@@ -204,6 +204,65 @@ tunnel rather than a LAN IP / `*.local`, add it to `ALLOWED_HOSTS` (see below).
 > the decoder's network (see the commented `networks:` block in `compose.yaml`).
 > The status line in `/control` shows *why* a fetch fails (DNS, refused, timeout).
 
+## Tuning from your phone / browser
+
+Once Skylight is running, all calibration and day-to-day controls happen from your phone
+or desktop browser (see also the visual walkthrough at
+[skylightceiling.com/build/tune](https://skylightceiling.com/build/tune)):
+
+1. **Open the control panel.** On your phone or browser on your home Wi-Fi, open:
+   - **Raspberry Pi:** `http://skylight.local:3000/control`
+   - **Docker:** `http://<host>:3000/control`
+   - **Local dev:** `http://<your-ip>:5173/control.html`
+
+   Add the page to your phone's home screen to use it as a dedicated remote control.
+   If the page won't open, check [skylightceiling.com/build/help](https://skylightceiling.com/build/help)
+   or the [Troubleshooting](#troubleshooting) section below.
+2. **Set your location.** Open **Location**, then type your address or tap **Current**.
+   Until you set this, Skylight defaults to San Francisco.
+3. **Import your runways.** Under **Location → Runways**, type your nearest airport's
+   ICAO or IATA code (e.g. `JFK` or `LHR`) and tap Enter. Real runways are drawn at
+   their true positions so departures and landings line up with them.
+4. **Position the projector.** Turn the lights off and place the projector on the floor
+   pointing up at the ceiling. Lower placement produces a larger projected image (many
+   LED projectors such as Yaber, XGIMI, and Samsung auto-focus).
+5. **Calibrate rotation and mirroring.** Open **Calibration** and drag the **Rotation**
+   slider until a real aircraft overhead and the projected plane on your ceiling move in
+   the same direction. If it moves the opposite way no matter how you rotate it, turn on
+   **Mirror horizontally** and try again. Lying on your back, north on the ceiling
+   should match real north. This only needs to be done once—settings are saved
+   automatically across reboots.
+
+Once calibrated, you can unplug the keyboard and mouse from the Pi and leave Skylight
+running (the Pi draws power similar to a phone charger, and the projector about as much
+as a TV).
+
+### Live adjustments
+
+From the same phone/browser control panel, you can tune the display in real time:
+- **Calibration → Radius:** Controls how far out to display aircraft.
+- **View** & **Palette:** Adjust brightness, comet trails, and color theme.
+- **Sky:** Toggle stars, constellations, planets, and satellites—including a jump to
+  the next International Space Station pass when one is coming.
+
+### Adding a radio later (Raspberry Pi)
+
+If you started in API-only mode and add an RTL-SDR radio later: plug the radio and
+keyboard back into the Pi, press **Alt+F4** to close Skylight, open Terminal, and
+re-run the installer. It detects the radio and restarts automatically:
+
+```bash
+curl -fsSL [skylightceiling.com/install](https://skylightceiling.com/install) | bash
+```
+
+### Optional Android app (third-party)
+
+If you prefer a native app over the browser control panel, there is an optional
+community-built **[Skylight Ceiling Companion App](https://github.com/ljohn2/Skylight-Ceiling-Android-App/releases/tag/Android-App)**.
+
+> **Note:** This Android app is an independent, third-party project and is **not
+> affiliated with, endorsed by, or maintained by the author of Skylight**.
+
 ## Troubleshooting
 
 **No planes, using the public API.** The view is centered on SFO until you set your
