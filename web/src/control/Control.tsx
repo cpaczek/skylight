@@ -678,7 +678,14 @@ export function Control() {
           <Row label="Anonymous usage ping" hint="once a day: a random id, version, radio or internet feed, Pi model. Never your location">
             <Toggle value={cfg.telemetry} onChange={(v) => set({ telemetry: v })} />
           </Row>
-          <button className="reset" onClick={() => conn.resetConfig()}>
+          <button
+            className="reset"
+            onClick={() => {
+              if (window.confirm("Reset all settings to defaults?")) {
+                conn.resetConfig();
+              }
+            }}
+          >
             Reset all to defaults
           </button>
         </Section>
