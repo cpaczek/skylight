@@ -3,29 +3,51 @@
 // and cached on disk for a month; if a refresh download fails, the stale
 // cache keeps working.
 
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { Airport, Runway } from "@shared/index.js";
+import { atomicWriteFile } from "./atomic-write.js";
 
 const BASE = "https://davidmegginson.github.io/ourairports-data";
 const MAX_AGE_MS = 30 * 24 * 3600_000;
 
+interface CsvMemCache {
+  mtimeMs: number;
+  size: number;
+  text: string;
+}
+const csvMemCache = new Map<string, CsvMemCache>();
+
 async function cachedCsv(dataDir: string, name: string): Promise<string> {
   const dir = join(dataDir, "ourairports");
   const path = join(dir, name);
+  let st: { mtimeMs: number; size: number } | null = null;
   let fresh = false;
   try {
-    fresh = Date.now() - (await stat(path)).mtimeMs < MAX_AGE_MS;
+    const s = await stat(path);
+    st = { mtimeMs: s.mtimeMs, size: s.size };
+    fresh = Date.now() - s.mtimeMs < MAX_AGE_MS;
   } catch {
     // not downloaded yet
+  }
+  if (fresh && st) {
+    const hit = csvMemCache.get(path);
+    if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+      return hit.text;
+    }
   }
   if (!fresh) {
     try {
       const res = await fetch(`${BASE}/${name}`, { signal: AbortSignal.timeout(60_000) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const text = await res.text();
-      await mkdir(dir, { recursive: true });
-      await writeFile(path, text);
+      await atomicWriteFile(path, text);
+      try {
+        const s = await stat(path);
+        csvMemCache.set(path, { mtimeMs: s.mtimeMs, size: s.size, text });
+      } catch {
+        /* ignore stat race */
+      }
       return text;
     } catch (e) {
       // fall through to a stale cache if we have one
@@ -33,7 +55,9 @@ async function cachedCsv(dataDir: string, name: string): Promise<string> {
     }
   }
   try {
-    return await readFile(path, "utf8");
+    const text = await readFile(path, "utf8");
+    if (st) csvMemCache.set(path, { mtimeMs: st.mtimeMs, size: st.size, text });
+    return text;
   } catch {
     throw new Error("airport database download failed — check the server's internet access");
   }
@@ -74,7 +98,7 @@ export async function lookupAirport(code: string, dataDir: string): Promise<Airp
   }
 
   const airportsCsv = await cachedCsv(dataDir, "airports.csv");
-  const lines = airportsCsv.split("\n");
+  const lines = airportsCsv.split(/\r?\n/);
   const h = parseCsvLine(lines[0]);
   const cIdent = h.indexOf("ident");
   const cName = h.indexOf("name");
@@ -105,7 +129,7 @@ export async function lookupAirport(code: string, dataDir: string): Promise<Airp
   }
 
   const runwaysCsv = await cachedCsv(dataDir, "runways.csv");
-  const rl = runwaysCsv.split("\n");
+  const rl = runwaysCsv.split(/\r?\n/);
   const rh = parseCsvLine(rl[0]);
   const col = (name: string) => rh.indexOf(name);
   const cAp = col("airport_ident");
@@ -156,7 +180,7 @@ export async function lookupCity(code: string, dataDir: string): Promise<string>
 
   try {
     const airportsCsv = await cachedCsv(dataDir, "airports.csv");
-    const lines = airportsCsv.split("\n");
+    const lines = airportsCsv.split(/\r?\n/);
     const h = parseCsvLine(lines[0]);
     const cIdent = h.indexOf("ident");
     const cIcao = h.indexOf("icao_code");
