@@ -165,7 +165,8 @@ sudo sed \
   "$APPDIR/pi-setup/skylight-server.service" \
   | sudo tee /etc/systemd/system/skylight-server.service >/dev/null
 sudo systemctl daemon-reload
-sudo systemctl enable --now skylight-server.service
+sudo systemctl enable skylight-server.service
+sudo systemctl restart skylight-server.service
 
 # Nightly self-update (git checkouts only): fast-forward to the release branch,
 # rebuild, restart. AUTO_UPDATE=0 skips it; disable later with

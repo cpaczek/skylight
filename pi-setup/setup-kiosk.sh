@@ -14,6 +14,7 @@ fi
 
 LAUNCH="$HOME/.local/bin/skylight-kiosk.sh"
 mkdir -p "$HOME/.local/bin"
+URL_ESCAPED="$(printf '%q' "$URL")"
 cat > "$LAUNCH" <<EOF
 #!/usr/bin/env bash
 # Kiosk launcher. NOTE: Chromium's native-Wayland GPU path crashes on the Pi 5
@@ -24,7 +25,7 @@ export XDG_RUNTIME_DIR=/run/user/\$(id -u)
 until curl -fsS http://localhost:3000/api/health >/dev/null 2>&1; do sleep 1; done
 command -v unclutter >/dev/null && unclutter -idle 0.1 &
 exec $CHROMIUM \\
-  --kiosk --ozone-platform=x11 --app=$URL \\
+  --kiosk --ozone-platform=x11 --app=$URL_ESCAPED \\
   --user-data-dir=\$HOME/.kiosk-profile --no-first-run --password-store=basic \\
   --noerrdialogs --disable-infobars --disable-session-crashed-bubble \\
   --check-for-update-interval=31536000 --start-fullscreen
@@ -59,18 +60,21 @@ elif command -v wayfire >/dev/null 2>&1; then
   touch "$INI"
   if ! grep -q "\[autostart\]" "$INI"; then printf "\n[autostart]\n" >> "$INI"; fi
   grep -q skylight-kiosk "$INI" || sed -i "/\[autostart\]/a skylight = $LAUNCH" "$INI"
-  grep -q "screensaver" "$INI" || sed -i "/\[autostart\]/a screensaver = false\ndpms = false" "$INI"
+  if ! grep -q "\[idle\]" "$INI"; then printf "\n[idle]\n" >> "$INI"; fi
+  grep -q "dpms_timeout" "$INI" || sed -i "/\[idle\]/a dpms_timeout = -1\nscreensaver_timeout = -1" "$INI"
   echo "==> wayfire detected; kiosk added to $INI"
 else
   # X11 / LXDE autostart fallback.
   AUTOSTART="$HOME/.config/lxsession/LXDE-pi/autostart"
   mkdir -p "$(dirname "$AUTOSTART")"
-  {
-    echo "@xset s off"
-    echo "@xset -dpms"
-    echo "@xset s noblank"
-    echo "@$LAUNCH"
-  } >> "$AUTOSTART"
+  if ! grep -q skylight-kiosk "$AUTOSTART" 2>/dev/null; then
+    {
+      echo "@xset s off"
+      echo "@xset -dpms"
+      echo "@xset s noblank"
+      echo "@$LAUNCH"
+    } >> "$AUTOSTART"
+  fi
   echo "==> X11/LXDE fallback; kiosk added to $AUTOSTART"
 fi
 
