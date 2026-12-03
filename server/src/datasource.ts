@@ -162,6 +162,8 @@ export class AggregatorGate {
 
   async wait(): Promise<void> {
     const now = Date.now();
+    // Clamp runaway future reservation drift if callers pile up.
+    if (this.nextSlotAt > now + 30_000) this.nextSlotAt = now + 30_000;
     const at = Math.max(now, this.nextSlotAt);
     this.nextSlotAt = at + AGGREGATOR_MIN_GAP_MS;
     if (at > now) await new Promise((r) => setTimeout(r, at - now));
@@ -264,6 +266,8 @@ export class Poller {
   private apiBackoffFor: string | null = null;
   /** When the api source was last asked for the primary feed. */
   private lastApiPollAt = 0;
+  private tickInFlight = false;
+  private apiInFlight = false;
   private gate: AggregatorGate;
 
   constructor(private o: PollerOptions) {
@@ -367,11 +371,19 @@ export class Poller {
   }
 
   private async refreshApi(): Promise<void> {
+    if (this.apiInFlight) return;
     if (this.o.getConfig().planetariumMode) return;
     if (this.apiBackedOff(Date.now())) return;
-    await this.gate.wait();
-    const list = await this.fetchList("api", Date.now());
-    if (list) this.lastApi = list;
+    this.apiInFlight = true;
+    try {
+      await this.gate.wait();
+      const list = await this.fetchList("api", Date.now());
+      if (list) this.lastApi = list;
+    } catch (err) {
+      console.error("[poller] refreshApi error:", err instanceof Error ? err.message : err);
+    } finally {
+      this.apiInFlight = false;
+    }
   }
 
   /** Still inside a 429 backoff? One provider's rate limit says nothing about
@@ -399,6 +411,18 @@ export class Poller {
   }
 
   private async tick(): Promise<void> {
+    if (this.tickInFlight) return;
+    this.tickInFlight = true;
+    try {
+      await this.doTick();
+    } catch (err) {
+      console.error("[poller] tick error:", err instanceof Error ? err.message : err);
+    } finally {
+      this.tickInFlight = false;
+    }
+  }
+
+  private async doTick(): Promise<void> {
     let now = Date.now();
 
     if (this.o.getConfig().planetariumMode) {
