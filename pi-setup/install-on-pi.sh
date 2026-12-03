@@ -62,7 +62,8 @@ esac
 
 if [ "$DATA_SOURCE" = radio ]; then
 echo "==> RTL-SDR Blog driver (works with V3/V4/V5, FlightAware Pro Stick, Nooelec, generic RTL2832U)"
-if ! command -v rtl_test >/dev/null 2>&1; then
+if [ ! -x /usr/local/bin/rtl_test ]; then
+  sudo apt-get purge -y 'librtlsdr*' rtl-sdr 2>/dev/null || true
   SRC=/tmp/rtl-sdr-blog
   rm -rf "$SRC"
   git clone --depth 1 https://github.com/rtlsdrblog/rtl-sdr-blog "$SRC"
