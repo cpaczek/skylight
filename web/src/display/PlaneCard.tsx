@@ -1,7 +1,16 @@
 import type { Aircraft, Config } from "@shared/index.js";
-import { routePlausible, greatCircleMiles, EMERGENCY_SQUAWKS } from "@shared/index.js";
+import {
+  routePlausible,
+  greatCircleMiles,
+  EMERGENCY_SQUAWKS,
+  formatAltitude,
+  formatSpeed,
+  formatDistance,
+  convertDistance,
+} from "@shared/index.js";
 import { useEffect, useState } from "react";
 
+const MAX_LOOKUP_CACHE = 500;
 const cityCache = new Map<string, string>();
 
 async function cityFor(code?: string | null): Promise<string | null> {
@@ -11,6 +20,10 @@ async function cityFor(code?: string | null): Promise<string | null> {
     const res = await fetch(`/api/city?code=${encodeURIComponent(code)}`);
     const data = await res.json();
     const city = data.city ?? code;
+    if (cityCache.size >= MAX_LOOKUP_CACHE) {
+      const first = cityCache.keys().next().value;
+      if (first !== undefined) cityCache.delete(first);
+    }
     cityCache.set(code, city);
     return city;
   } catch {
@@ -26,6 +39,10 @@ async function airlineFor(callsign?: string | null): Promise<string | null> {
   try {
     const res = await fetch(`/api/airline?callsign=${encodeURIComponent(callsign)}`);
     const data = await res.json();
+    if (airlineCache.size >= MAX_LOOKUP_CACHE) {
+      const first = airlineCache.keys().next().value;
+      if (first !== undefined) airlineCache.delete(first);
+    }
     airlineCache.set(callsign, data.name ?? null);
     return data.name ?? null;
   } catch {
@@ -33,10 +50,12 @@ async function airlineFor(callsign?: string | null): Promise<string | null> {
   }
 }
 
-function relatableAltitude(ft?: number | null): string {
+function relatableAltitude(ft: number | null | undefined, cfg: Config): string {
   if (ft == null) return "altitude unknown";
-  const miles = (ft / 5280).toFixed(1);
-  return `${ft.toLocaleString("en-US")} ft · about ${miles} mi up`;
+  const primary = formatAltitude(ft, cfg.altitudeUnit);
+  const dist = convertDistance(ft / 5280, cfg.distanceUnit).toFixed(1);
+  const unit = cfg.distanceUnit === "km" ? "km" : "mi";
+  return `${primary} · about ${dist} ${unit} up`;
 }
 
 function verticalTrend(rate?: number | null): string | null {
@@ -48,9 +67,10 @@ function verticalTrend(rate?: number | null): string | null {
 const COMPASS = ["N","NNE","NE","ENE","E","ESE","SE","SSE","S","SSW","SW","WSW","W","WNW","NW","NNW"];
 
 function headingLabel(track?: number | null): string | null {
-  if (track == null) return null;
-  const idx = Math.round(track / 22.5) % 16;
-  return `${Math.round(track)}° ${COMPASS[idx]}`;
+  if (track == null || !Number.isFinite(track)) return null;
+  const norm = ((track % 360) + 360) % 360;
+  const idx = Math.round(norm / 22.5) % 16;
+  return `${Math.round(norm)}° ${COMPASS[idx]}`;
 }
 
 function milesToGo(ac: Aircraft, destCode: string | null | undefined): number | null {
@@ -186,9 +206,9 @@ export function PlaneCard(props: { ac: Aircraft; cfg: Config; onClose: () => voi
 
       <div style={{ height: 1, background: "rgba(255,255,255,0.06)", margin: "10px 0 8px" }} />
 
-      <Row label="Altitude" value={relatableAltitude(alt ?? undefined)} />
+      <Row label="Altitude" value={relatableAltitude(alt ?? undefined, cfg)} />
       {trend && <Row label="Vertical" value={trend} />}
-      {ac.gs != null && <Row label="Speed" value={`${Math.round(ac.gs)} kt`} />}
+      {ac.gs != null && <Row label="Speed" value={formatSpeed(ac.gs, cfg.speedUnit)} />}
       {ac.registration && <Row label="Tail #" value={ac.registration} />}
       {heading && <Row label="Heading" value={heading} />}
       {ac.squawk && (
@@ -208,7 +228,7 @@ export function PlaneCard(props: { ac: Aircraft; cfg: Config; onClose: () => voi
             const mi = milesToGo(ac, route?.dest);
             return mi != null ? (
               <div style={{ color: "#8B98AC", fontSize: 12, marginTop: 2 }}>
-                {mi.toLocaleString("en-US")} mi to go
+                {formatDistance(mi, cfg.distanceUnit)} to go
               </div>
             ) : null;
           })()}

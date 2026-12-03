@@ -73,6 +73,14 @@ export function Display() {
   // Only for the custom cursor dot's styling while dragging — everything
   // else about drag state lives in dragRef to avoid extra re-renders.
   const [cardDragging, setCardDragging] = useState(false);
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      if (idleTimer.current) clearTimeout(idleTimer.current);
+    };
+  }, []);
 
   // Create renderer once.
   useEffect(() => {
@@ -271,9 +279,14 @@ export function Display() {
       }
     };
 
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener("mousemove", onMove);
       window.removeEventListener("mouseup", onUp);
+      if (dragCleanupRef.current === cleanup) dragCleanupRef.current = null;
+    };
+
+    const onUp = () => {
+      cleanup();
       if (drag.dragging) {
         // Anchor future frames at the offset between the object and where
         // the card was actually dropped, not the default offset.
@@ -294,6 +307,8 @@ export function Display() {
       setCardDragging(false);
     };
 
+    dragCleanupRef.current?.();
+    dragCleanupRef.current = cleanup;
     window.addEventListener("mousemove", onMove);
     window.addEventListener("mouseup", onUp);
   };
@@ -301,6 +316,9 @@ export function Display() {
   // Keyboard calibration (handy when a keyboard is plugged into the Pi).
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
       const c = configRef.current;
       switch (e.key) {
         case "r":

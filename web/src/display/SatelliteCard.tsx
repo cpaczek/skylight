@@ -12,9 +12,18 @@ let satCatPromise: Promise<Map<string, SatCatEntry>> | null = null;
 function getSatCat(): Promise<Map<string, SatCatEntry>> {
   if (!satCatPromise) {
     satCatPromise = fetch("/api/satcat")
-      .then((r) => (r.ok ? r.json() : []))
-      .then((entries: SatCatEntry[]) => new Map(entries.map((e) => [e.noradId, e])))
-      .catch(() => new Map<string, SatCatEntry>());
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json() as Promise<SatCatEntry[]>;
+      })
+      .then((entries) => {
+        if (!entries.length) satCatPromise = null; // allow retry once populated
+        return new Map(entries.map((e) => [e.noradId, e]));
+      })
+      .catch(() => {
+        satCatPromise = null; // do not permanently cache transient failures
+        return new Map<string, SatCatEntry>();
+      });
   }
   return satCatPromise;
 }
