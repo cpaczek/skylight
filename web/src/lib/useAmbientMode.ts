@@ -67,20 +67,29 @@ export function useAmbientMode(): AmbientMode {
   // Whether the user wants the lock held — drives re-acquisition after the OS
   // auto-releases the sentinel (tab hidden, device sleep).
   const wantLockRef = useRef(false);
+  const mountedRef = useRef(true);
 
   const acquireLock = useCallback(async () => {
     const wl = (navigator as Navigator & { wakeLock?: { request: (t: "screen") => Promise<any> } }).wakeLock;
-    if (!wl) return;
+    if (!wl || !wantLockRef.current) return;
     try {
       const s = await wl.request("screen");
+      if (!mountedRef.current || !wantLockRef.current) {
+        void s.release().catch(() => {});
+        return;
+      }
+      const prev = sentinelRef.current;
       sentinelRef.current = s;
+      if (prev && prev !== s) void prev.release().catch(() => {});
       setWakeLocked(true);
       s.addEventListener("release", () => {
-        setWakeLocked(false);
-        sentinelRef.current = null;
+        if (sentinelRef.current === s) {
+          sentinelRef.current = null;
+          setWakeLocked(false);
+        }
       });
     } catch {
-      setWakeLocked(false);
+      if (mountedRef.current) setWakeLocked(false);
     }
   }, []);
 
@@ -164,7 +173,14 @@ export function useAmbientMode(): AmbientMode {
   }, [acquireLock]);
 
   // Release the lock if the component unmounts while held.
-  useEffect(() => () => void releaseLock(), [releaseLock]);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      wantLockRef.current = false;
+      void releaseLock();
+    };
+  }, [releaseLock]);
 
   return { active, wakeLocked, enter, exit, toggle };
 }
