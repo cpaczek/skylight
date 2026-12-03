@@ -209,6 +209,7 @@ export class Renderer {
   private ctx: CanvasRenderingContext2D;
   private tracks = new Map<string, Track>();
   private raf = 0;
+  private tleTimer: ReturnType<typeof setInterval> | null = null;
   private dpr = 1;
   private w = 0;
   private h = 0;
@@ -229,6 +230,7 @@ export class Renderer {
    *  the staleness clock pauses so a transient fetch failure doesn't wipe the
    *  sky and re-spawn everything seconds later (#24). */
   private sourceDownAt: number | null = null;
+  private pendingRecovery = false;
 
   private lastPickables: Pickable[] = [];
   private satPickables: Pickable[] = [];
@@ -250,7 +252,8 @@ export class Renderer {
 
   start(): void {
     void this.fetchTles();
-    setInterval(() => void this.fetchTles(), 3600_000);
+    if (this.tleTimer) clearInterval(this.tleTimer);
+    this.tleTimer = setInterval(() => void this.fetchTles(), 3600_000);
     const loop = (now: number) => {
       this.raf = requestAnimationFrame(loop);
       // Cap to maxFps via an accumulator: advance a running "due" time by whole
@@ -335,6 +338,10 @@ export class Renderer {
   }
   stop(): void {
     cancelAnimationFrame(this.raf);
+    if (this.tleTimer) {
+      clearInterval(this.tleTimer);
+      this.tleTimer = null;
+    }
   }
 
   resize(): void {
@@ -348,14 +355,25 @@ export class Renderer {
 
   /** Source health from server status messages. */
   setSourceOk(ok: boolean): void {
-    if (ok) this.sourceDownAt = null;
-    else this.sourceDownAt ??= performance.now();
+    if (ok) {
+      // Wait for the first fresh aircraft snapshot before releasing the outage
+      // staleness pause so tracks aren't wiped in the brief gap after reconnect.
+      if (this.sourceDownAt !== null) this.pendingRecovery = true;
+    } else {
+      this.pendingRecovery = false;
+      this.sourceDownAt ??= performance.now();
+    }
   }
 
   /** Feed a fresh snapshot. Stamps each fix with local arrival time. */
   update(aircraft: Aircraft[]): void {
     const cfg = this.getConfig();
     const now = performance.now();
+    if (this.pendingRecovery) {
+      this.sourceDownAt = null;
+      this.pendingRecovery = false;
+    }
+    const keep = Math.max(cfg.trailSeconds, 6) * 1000 + 4000;
     for (const ac of aircraft) {
       if (!this.passesFilter(ac, cfg)) continue;
       const hasPos = ac.lat != null && ac.lon != null;
@@ -381,6 +399,24 @@ export class Renderer {
           last.altFt !== altFt
         ) {
           tr.history.push({ t: now, m, altFt, track: ac.track, gs: ac.gs });
+        }
+        while (tr.history.length > 2 && now - tr.history[0].t > keep) tr.history.shift();
+      }
+    }
+    // Prune stale tracks even when rAF is paused (backgrounded tab) so memory
+    // never grows unboundedly over 24/7 operation.
+    const maxStaleMs = Math.max(cfg.staleSec, 90) * 1000;
+    for (const [hex, tr] of this.tracks) {
+      if (now - tr.lastSeen > maxStaleMs) {
+        this.tracks.delete(hex);
+        this.hoverScale.delete(hex);
+        this.lastAlpha.delete(hex);
+      }
+    }
+    if (this.hoverScale.size > 200) {
+      for (const id of this.hoverScale.keys()) {
+        if (id !== this.hoveredId && id !== this.selectedId && !this.tracks.has(id)) {
+          this.hoverScale.delete(id);
         }
       }
     }
@@ -1361,7 +1397,7 @@ export class Renderer {
       ctx.lineJoin = "round";
 
       let y = box.y;
-      let lastLineKind;
+      let lastLineKind: string | undefined;
       for (const ln of lines) {
         if (ln.kind === "title") {
           ctx.font = `500 14px ${cfg.fonts.label}`;
@@ -1381,8 +1417,10 @@ export class Renderer {
           }
         }
 
-        // after drawing the title we need a to draw further down for the following line (due to the larger font size of the title)
-        y += lastLineKind === "title" ? lh + 2 : lh;
+        // Advance below the previous line (line 0 starts at box.y inside the collision box).
+        if (lastLineKind !== undefined) {
+          y += lastLineKind === "title" ? lh + 2 : lh;
+        }
 
         ctx.strokeText(ln.text, box.x, y);
         ctx.fillText(ln.text, box.x, y);
@@ -1469,18 +1507,33 @@ function hexSeed(hex: string): number {
   return (n / 360) * Math.PI * 2;
 }
 
+const tzCache = new Map<string, string>();
+const tzFormatterCache = new Map<string, Intl.DateTimeFormat>();
+
 /** Civil local time at a place as HH:MM (real timezone incl. DST). Falls
  *  back to longitude-based mean solar time if the tz lookup fails — solar
  *  time can read ~an hour off the wall clock (#25). */
 function localTimeAt(lat: number, lon: number): string {
   try {
-    const tz = tzLookup(lat, lon);
-    return new Date().toLocaleTimeString([], {
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: false,
-      timeZone: tz,
-    });
+    const key = `${Math.round(lat * 10)},${Math.round(lon * 10)}`;
+    let tz = tzCache.get(key);
+    if (!tz) {
+      tz = tzLookup(lat, lon);
+      if (tzCache.size >= 500) tzCache.clear();
+      tzCache.set(key, tz);
+    }
+    let fmt = tzFormatterCache.get(tz);
+    if (!fmt) {
+      fmt = new Intl.DateTimeFormat([], {
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+        timeZone: tz,
+      });
+      if (tzFormatterCache.size >= 100) tzFormatterCache.clear();
+      tzFormatterCache.set(tz, fmt);
+    }
+    return fmt.format(new Date());
   } catch {
     const now = new Date();
     const utcMin = now.getUTCHours() * 60 + now.getUTCMinutes();
