@@ -152,6 +152,15 @@ corepack prepare pnpm@10.28.2 --activate
 
 echo "==> Build the app"
 cd "$APPDIR"
+MEM_KB="$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || true)"
+MEM_KB="${MEM_KB:-0}"
+if [ "$MEM_KB" -gt 0 ] && [ "$MEM_KB" -le 1572864 ]; then
+  # Cap V8 heap on <= 1.5 GB Pis so Vite/Rollup/esbuild don't OOM during build.
+  export NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=384"
+  if ! awk 'NR>1{n++} END{exit (n?0:1)}' /proc/swaps 2>/dev/null; then
+    echo "WARN: low-RAM Pi detected with no active swap/zram; pnpm build may OOM"
+  fi
+fi
 pnpm install
 pnpm build
 
