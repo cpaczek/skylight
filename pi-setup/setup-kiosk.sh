@@ -23,11 +23,25 @@ export XDG_RUNTIME_DIR=/run/user/\$(id -u)
 # Wait for the tracker server to be up.
 until curl -fsS http://localhost:3000/api/health >/dev/null 2>&1; do sleep 1; done
 command -v unclutter >/dev/null && unclutter -idle 0.1 &
+
+EXTRA_FLAGS=()
+MEM_KB=\$(awk '/^MemTotal:/ {print \$2}' /proc/meminfo 2>/dev/null || true)
+MEM_KB="\${MEM_KB:-0}"
+if [ "\$MEM_KB" -gt 0 ] && [ "\$MEM_KB" -le 1572864 ]; then
+  EXTRA_FLAGS+=(--js-flags="--max-old-space-size=128")
+fi
+
 exec $CHROMIUM \\
   --kiosk --ozone-platform=x11 --app=$URL \\
   --user-data-dir=\$HOME/.kiosk-profile --no-first-run --password-store=basic \\
   --noerrdialogs --disable-infobars --disable-session-crashed-bubble \\
-  --check-for-update-interval=31536000 --start-fullscreen
+  --check-for-update-interval=31536000 --start-fullscreen \\
+  --disable-extensions --disable-background-networking --disable-sync \\
+  --disable-translate --disable-component-update \\
+  --disable-features=Translate,BackForwardCache,MediaRouter,OptimizationHints \\
+  --disk-cache-size=10485760 --media-cache-size=10485760 \\
+  --renderer-process-limit=1 \\
+  "\${EXTRA_FLAGS[@]}"
 EOF
 chmod +x "$LAUNCH"
 
