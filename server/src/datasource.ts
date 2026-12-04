@@ -246,8 +246,10 @@ export class Poller {
   private apiTimer: ReturnType<typeof setInterval> | null = null;
   private status: SourceStatus;
   private last: Aircraft[] = [];
-  /** Most recent API snapshot, used to supplement the radio. */
+  /** Most recent API snapshot, used to supplement (or fall back for) the radio. */
   private lastApi: Aircraft[] = [];
+  /** Timestamp of the last successful API supplement fetch (ms epoch). */
+  private lastApiOkAt: number | null = null;
   /** hex -> last good enrichment, so resolved routes never flicker back to "—". */
   private sticky = new Map<string, StickyEnrichment>();
   /** hex -> a route the geometry contradicted, for this callsign. Once caught
@@ -257,8 +259,9 @@ export class Poller {
     string,
     { callsign: string; knownOrigin?: string; knownDestination?: string; lastSeen: number }
   >();
-  /** Why the last poll failed, formatted for the status line. */
-  private lastError: string | null = null;
+  /** Why the last poll failed per source, formatted for the status line. */
+  private lastRadioError: string | null = null;
+  private lastApiError: string | null = null;
   private lastErrorLogAt = 0;
   /** After an HTTP 429, no API requests until this timestamp. */
   private apiBackoffUntil = 0;
@@ -325,6 +328,8 @@ export class Poller {
       clearInterval(this.apiTimer);
       this.apiTimer = null;
       this.lastApi = [];
+      this.lastApiOkAt = null;
+      this.lastApiError = null;
     }
   }
 
@@ -344,6 +349,8 @@ export class Poller {
         const ac = normalize(raw, now, jsonAgeSec);
         if (ac) list.push(ac);
       }
+      if (source === "radio") this.lastRadioError = null;
+      else this.lastApiError = null;
       // Area APIs sometimes return a far wider box than the radius we asked
       // for, so a 3-mile setup ends up showing flights across the country.
       // Trim to the configured radius ourselves (matching the renderer's
@@ -361,7 +368,9 @@ export class Poller {
       } catch {
         // keep the raw url — a malformed one is itself the diagnosis
       }
-      this.lastError = `${source} fetch failed: ${reason} (${host})`;
+      const errMsg = `${source} fetch failed: ${reason} (${host})`;
+      if (source === "radio") this.lastRadioError = errMsg;
+      else this.lastApiError = errMsg;
       if (now - this.lastErrorLogAt > 30_000) {
         this.lastErrorLogAt = now;
         console.error(`[poller] ${source} fetch failed: ${reason} — ${url}`);
@@ -377,8 +386,12 @@ export class Poller {
     this.apiInFlight = true;
     try {
       await this.gate.wait();
-      const list = await this.fetchList("api", Date.now());
-      if (list) this.lastApi = list;
+      const fetchedAt = Date.now();
+      const list = await this.fetchList("api", fetchedAt);
+      if (list) {
+        this.lastApi = list;
+        this.lastApiOkAt = fetchedAt;
+      }
     } catch (err) {
       console.error("[poller] refreshApi error:", err instanceof Error ? err.message : err);
     } finally {
@@ -457,26 +470,63 @@ export class Poller {
       now = Date.now();
     }
     const primary = await this.fetchList(this.o.source, now);
+    const supplement = this.o.source === "radio" && this.o.supplementApi;
+    const apiMaxAgeMs = Math.max(this.o.apiPollMs * 4, 30_000);
+    const apiFresh = this.lastApiOkAt !== null && now - this.lastApiOkAt <= apiMaxAgeMs;
+
     if (primary === null) {
+      // In radio mode with API supplement enabled, gracefully fall back to the
+      // public API snapshot whenever the local radio is unplugged or offline.
+      if (supplement && apiFresh) {
+        const fallback = this.lastApi.map((ac) => ({ ...ac }));
+        for (const ac of fallback) this.enrich(ac, now);
+        this.last = fallback;
+        this.pruneSticky(now);
+        this.status = {
+          source: this.o.source,
+          ok: true,
+          count: fallback.length,
+          lastOk: this.lastApiOkAt,
+          message: `API fallback (${this.lastRadioError ?? "radio unavailable"})`,
+        };
+        this.o.onSnapshot(now, fallback);
+        this.o.onStatus(this.status);
+        return;
+      }
+
+      const primaryErr =
+        this.o.source === "radio" ? this.lastRadioError : this.lastApiError;
+      const msg =
+        supplement && this.lastApiError
+          ? `${primaryErr ?? "radio fetch failed"} · ${this.lastApiError}`
+          : primaryErr ?? "source fetch failed";
       this.status = {
         ...this.status,
         ok: false,
-        message: this.lastError ?? "source fetch failed",
+        message: msg,
       };
       this.o.onStatus(this.status);
       return;
     }
-    const supplement = this.o.source === "radio" && this.o.supplementApi;
-    const merged = supplement ? mergeSources(primary, this.lastApi) : primary;
+
+    const freshApiList = supplement && apiFresh ? this.lastApi : [];
+    const merged = supplement ? mergeSources(primary, freshApiList) : primary;
     for (const ac of merged) this.enrich(ac, now);
     this.last = merged;
     this.pruneSticky(now);
+    const statusMsg = !supplement
+      ? undefined
+      : apiFresh
+        ? `radio + ${freshApiList.length} via API`
+        : this.lastApiError
+          ? `radio only (${this.lastApiError})`
+          : `radio + ${freshApiList.length} via API`;
     this.status = {
       source: this.o.source,
       ok: true,
       count: merged.length,
       lastOk: now,
-      message: supplement ? `radio + ${this.lastApi.length} via API` : undefined,
+      message: statusMsg,
     };
     this.o.onSnapshot(now, merged);
     this.o.onStatus(this.status);
