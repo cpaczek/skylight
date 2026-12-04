@@ -60,6 +60,7 @@ case "$DATA_SOURCE" in
   *) echo "ERROR: DATA_SOURCE must be 'radio' or 'api' (got '$DATA_SOURCE')." >&2; exit 1 ;;
 esac
 
+RADIO_URL="${AIRCRAFT_JSON_URL:-http://localhost:8080/data/aircraft.json}"
 if [ "$DATA_SOURCE" = radio ]; then
 echo "==> RTL-SDR Blog driver (works with V3/V4/V5, FlightAware Pro Stick, Nooelec, generic RTL2832U)"
 if ! command -v rtl_test >/dev/null 2>&1; then
@@ -116,26 +117,25 @@ RestartSec=3
 [Install]
 WantedBy=multi-user.target
 EOF
-  # Serve /run/dump1090-fa on :8080 via a tiny static server. The data symlink
-  # puts the files at /data/aircraft.json - where dump1090's own web server has
-  # them and where Skylight looks by default - as well as at /aircraft.json,
-  # which installs from before the default changed still point at.
-  sudo tee /etc/systemd/system/dump1090-json.service >/dev/null <<EOF
-[Unit]
-Description=Serve dump1090 aircraft.json on :8080
-After=dump1090-fa.service
-[Service]
-ExecStartPre=/bin/mkdir -p /run/dump1090-fa
-ExecStartPre=/bin/ln -sfn . /run/dump1090-fa/data
-ExecStart=/usr/bin/python3 -m http.server 8080 --directory /run/dump1090-fa
-Restart=always
-RestartSec=2
-[Install]
-WantedBy=multi-user.target
-EOF
+  # Skylight reads /run/dump1090-fa/aircraft.json directly via file://, so no
+  # Python HTTP wrapper (dump1090-json) is needed. On upgrades from older
+  # installs, migrate the old default radioUrl and retire dump1090-json.
+  if [ -z "${AIRCRAFT_JSON_URL:-}" ]; then
+    RADIO_URL="file:///run/dump1090-fa/aircraft.json"
+  fi
+  if [ "$RADIO_URL" = "file:///run/dump1090-fa/aircraft.json" ]; then
+    CFG_FILE="$APPDIR/server/data/config.json"
+    if [ -f "$CFG_FILE" ] && grep -q '"http://localhost:8080/data/aircraft.json"' "$CFG_FILE"; then
+      sed -i 's#"http://localhost:8080/data/aircraft.json"#"file:///run/dump1090-fa/aircraft.json"#g' "$CFG_FILE"
+      echo "==> migrated config.json radioUrl to direct file:// read"
+    fi
+    if systemctl list-unit-files dump1090-json.service >/dev/null 2>&1; then
+      sudo systemctl disable --now dump1090-json.service 2>/dev/null || true
+    fi
+  fi
   sudo systemctl daemon-reload
-  sudo systemctl enable dump1090-fa.service dump1090-json.service
-  sudo systemctl restart dump1090-fa.service dump1090-json.service
+  sudo systemctl enable dump1090-fa.service
+  sudo systemctl restart dump1090-fa.service
 fi
 else
   echo "==> api source: skipping the RTL-SDR driver and decoder (re-run with a radio plugged in to add them)"
@@ -162,6 +162,7 @@ sudo sed \
   -e "s#__APPDIR__#$APPDIR#g" \
   -e "s#__PNPM__#$PNPM_BIN#g" \
   -e "s#__DATA_SOURCE__#$DATA_SOURCE#g" \
+  -e "s#__RADIO_URL__#$RADIO_URL#g" \
   "$APPDIR/pi-setup/skylight-server.service" \
   | sudo tee /etc/systemd/system/skylight-server.service >/dev/null
 sudo systemctl daemon-reload
@@ -201,7 +202,7 @@ echo "  Display : http://localhost:3000/  (point Chromium kiosk here — see set
 echo "  Control : http://$IP:3000/control  (open on your phone; also http://$(hostname).local:3000/control)"
 if [ "$DATA_SOURCE" = radio ]; then
   echo "  Source  : radio (local RTL-SDR; adsb.fi merged in as a supplement)"
-  echo "  Decoder : http://$IP:8080/data/aircraft.json  (raw decoded feed)"
+  echo "  Decoder : $RADIO_URL  (raw decoded feed)"
 else
   echo "  Source  : api (adsb.fi, no radio) - re-run with a radio plugged in to switch"
 fi
@@ -212,6 +213,10 @@ else
 fi
 echo
 if [ "$DATA_SOURCE" = radio ]; then
-  echo "Verify decode:  curl -s localhost:8080/data/aircraft.json | head"
+  if [ "$RADIO_URL" = "file:///run/dump1090-fa/aircraft.json" ]; then
+    echo "Verify decode:  head -c 300 /run/dump1090-fa/aircraft.json; echo"
+  else
+    echo "Verify decode:  curl -s localhost:8080/data/aircraft.json | head"
+  fi
   echo "  (rtl_test -t only works while the decoder is stopped: sudo systemctl stop dump1090-fa)"
 fi

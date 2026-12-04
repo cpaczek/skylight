@@ -16,8 +16,30 @@ export class ConfigValidationError extends Error {
   }
 }
 
-function validateUrlField(field: string, value: unknown): void {
-  const error = `${field} must be an http or https URL`;
+export function isLocalJsonFileUrl(value: string): boolean {
+  try {
+    // Check raw input before WHATWG URL dot-segment normalization strips "..".
+    const rawDecoded = decodeURIComponent(value);
+    if (rawDecoded.includes("\0")) return false;
+    if (rawDecoded.split(/[\\/]/).includes("..")) return false;
+    const parsed = new URL(value);
+    if (parsed.protocol !== "file:") return false;
+    if (parsed.hostname && parsed.hostname !== "localhost") return false;
+    const decoded = decodeURIComponent(parsed.pathname);
+    if (decoded.includes("\0")) return false;
+    if (!decoded.toLowerCase().endsWith(".json")) return false;
+    if (decoded.split(/[\\/]/).includes("..")) return false;
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function validateUrlField(field: (typeof URL_FIELDS)[number], value: unknown): void {
+  const error =
+    field === "radioUrl"
+      ? `${field} must be an http(s) URL or a local file://*.json path`
+      : `${field} must be an http or https URL`;
   if (typeof value !== "string") {
     throw new ConfigValidationError(error);
   }
@@ -27,6 +49,7 @@ function validateUrlField(field: string, value: unknown): void {
     // characters, so it parses fine unsubstituted.
     const { protocol } = new URL(value);
     if (protocol === "http:" || protocol === "https:") return;
+    if (field === "radioUrl" && protocol === "file:" && isLocalJsonFileUrl(value)) return;
   } catch {
     // Fall through to the common validation error.
   }

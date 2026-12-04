@@ -1,5 +1,10 @@
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { DEFAULT_CONFIG } from "@shared/index.js";
+import { ConfigStore, ConfigValidationError } from "../src/config-store.js";
 import { Poller, type PollerOptions } from "../src/datasource.js";
 import type { RouteEnricher } from "../src/enrich/routes.js";
 
@@ -65,5 +70,78 @@ describe("Poller supplement-timer lifecycle (#15)", () => {
     // Primary api polls at 1s and 3s over 4100ms; a live supplement timer
     // would add 1 more at 4s.
     expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("direct file:// radioUrl support", () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it("validates local file://*.json for radioUrl while keeping apiUrl HTTP-only", () => {
+    const store = new ConfigStore("/nonexistent/config.json");
+    expect(
+      store.patch({ radioUrl: "file:///run/dump1090-fa/aircraft.json" }).radioUrl,
+    ).toBe("file:///run/dump1090-fa/aircraft.json");
+    expect(() => store.patch({ radioUrl: "file:///etc/passwd" })).toThrow(ConfigValidationError);
+    expect(() => store.patch({ radioUrl: "file:///run/../etc/secret.json" })).toThrow(
+      ConfigValidationError,
+    );
+    expect(() => store.patch({ apiUrl: "file:///tmp/api.json" })).toThrow(ConfigValidationError);
+  });
+
+  it("reads aircraft.json directly from disk without HTTP fetch and reports ENOENT cleanly", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "skylight-radio-"));
+    const fetchSpy = vi.fn();
+    vi.stubGlobal("fetch", fetchSpy);
+    try {
+      const jsonPath = join(dir, "aircraft.json");
+      writeFileSync(
+        jsonPath,
+        JSON.stringify({
+          now: Date.now() / 1000,
+          aircraft: [{ hex: "abc123", flight: "UAL1 ", lat: 42.2, lon: -89.1, alt_baro: 12000 }],
+        }),
+      );
+      const fileUrl = pathToFileURL(jsonPath).href;
+      let snapCount = 0;
+      let lastStatus: { ok: boolean; count: number; message?: string } | null = null;
+      const poller = new Poller(
+        makeOpts({
+          source: "radio",
+          supplementApi: false,
+          getConfig: () => ({ ...DEFAULT_CONFIG, radioUrl: fileUrl }),
+          onSnapshot: (_now, list) => {
+            snapCount = list.length;
+          },
+          onStatus: (s) => {
+            lastStatus = s;
+          },
+        }),
+      );
+      await (poller as unknown as { tick: () => Promise<void> }).tick();
+      expect(fetchSpy).not.toHaveBeenCalled();
+      expect(snapCount).toBe(1);
+      expect(lastStatus?.ok).toBe(true);
+      expect(lastStatus?.count).toBe(1);
+
+      const missingUrl = pathToFileURL(join(dir, "missing.json")).href;
+      const missingPoller = new Poller(
+        makeOpts({
+          source: "radio",
+          supplementApi: false,
+          getConfig: () => ({ ...DEFAULT_CONFIG, radioUrl: missingUrl }),
+          onStatus: (s) => {
+            lastStatus = s;
+          },
+        }),
+      );
+      await (missingPoller as unknown as { tick: () => Promise<void> }).tick();
+      expect(lastStatus?.ok).toBe(false);
+      expect(lastStatus?.message).toContain("file not found");
+      expect(lastStatus?.message).toContain("missing.json");
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
