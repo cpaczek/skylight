@@ -3,7 +3,7 @@
 // panel is reachable from your phone on the LAN.
 
 import { createServer } from "node:http";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, resolve } from "node:path";
 import { existsSync, readFileSync } from "node:fs";
 import express from "express";
@@ -25,11 +25,17 @@ const __dirname = dirname(fileURLToPath(import.meta.url));
 const DATA_DIR = resolve(__dirname, "../data");
 const WEB_DIST = resolve(__dirname, "../../web/dist");
 
+function normalizeRadioUrl(raw: string | undefined): string {
+  const trimmed = raw?.trim();
+  if (!trimmed) return "http://localhost:8080/data/aircraft.json";
+  if (trimmed.startsWith("/")) return pathToFileURL(trimmed).href;
+  return trimmed;
+}
+
 const PORT = Number(process.env.PORT ?? 3000);
 const HOST = process.env.HOST ?? "0.0.0.0";
 const SOURCE = (process.env.DATA_SOURCE as DataSource) ?? "radio";
-const RADIO_URL =
-  process.env.AIRCRAFT_JSON_URL ?? "http://localhost:8080/data/aircraft.json";
+const RADIO_URL = normalizeRadioUrl(process.env.AIRCRAFT_JSON_URL);
 const API_URL = process.env.API_URL ?? DEFAULT_CONFIG.apiUrl;
 const POLL_MS = Number(process.env.POLL_MS ?? 1000);
 const ROUTE_CACHE_HOURS = Number(process.env.ROUTE_CACHE_HOURS ?? 12);

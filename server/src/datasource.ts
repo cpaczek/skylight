@@ -3,9 +3,12 @@
 // ADS-B aggregators (adsb.lol, adsb.fi, airplanes.live) all speak the readsb
 // JSON schema, so one normalizer covers every source.
 
+import { readFile } from "node:fs/promises";
+import { fileURLToPath } from "node:url";
 import type { Aircraft, Config, DataSource } from "@shared/index.js";
 import type { SourceStatus } from "@shared/index.js";
 import { NM_PER_MILE, llToMeters, metersToMiles, rangeMeters } from "@shared/index.js";
+import { isLocalJsonFileUrl } from "./config-store.js";
 import { lookupAirline, lookupType } from "./enrich/tables.js";
 import type { RouteEnricher } from "./enrich/routes.js";
 import { checkRoute, type RouteFields } from "./enrich/route-check.js";
@@ -84,7 +87,14 @@ class HttpError extends Error {
   }
 }
 
-async function fetchJson(url: string): Promise<any> {
+async function fetchJson(url: string, source: DataSource): Promise<any> {
+  if (source === "radio" && url.startsWith("file:")) {
+    if (!isLocalJsonFileUrl(url)) {
+      throw new Error("radioUrl file:// target must be a local .json file");
+    }
+    const raw = await readFile(fileURLToPath(url), "utf8");
+    return JSON.parse(raw);
+  }
   const res = await fetch(url, {
     headers: { "User-Agent": API_USER_AGENT },
     signal: AbortSignal.timeout(5000),
@@ -125,6 +135,10 @@ function describeFetchError(e: unknown, source: DataSource): string {
       return "connect timeout";
     case "ECONNRESET":
       return "connection reset";
+    case "ENOENT":
+      return "file not found";
+    case "EACCES":
+      return "permission denied";
   }
   if (code) return code;
   return e.message || "fetch failed";
@@ -327,7 +341,7 @@ export class Poller {
   private async fetchList(source: DataSource, now: number): Promise<Aircraft[] | null> {
     const url = source === "radio" ? this.o.getConfig().radioUrl : this.buildApiUrl();
     try {
-      const json = await fetchJson(url);
+      const json = await fetchJson(url, source);
       const rawList: RawAircraft[] = json.aircraft ?? json.ac ?? [];
       // Document age at read time (readsb `now` is epoch seconds). Clamped:
       // an aggregator's clock skew must not turn into phantom staleness.
@@ -353,7 +367,8 @@ export class Poller {
       }
       let host = url;
       try {
-        host = new URL(url).host;
+        const parsed = new URL(url);
+        host = parsed.protocol === "file:" ? parsed.pathname : parsed.host || url;
       } catch {
         // keep the raw url — a malformed one is itself the diagnosis
       }
