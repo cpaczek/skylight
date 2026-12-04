@@ -156,11 +156,11 @@ pnpm install
 pnpm build
 
 echo "==> skylight-server systemd service"
-PNPM_BIN="$(command -v pnpm)"
+NODE_BIN="$(command -v node)"
 sudo sed \
   -e "s#__USER__#$USER_NAME#g" \
   -e "s#__APPDIR__#$APPDIR#g" \
-  -e "s#__PNPM__#$PNPM_BIN#g" \
+  -e "s#__NODE__#$NODE_BIN#g" \
   -e "s#__DATA_SOURCE__#$DATA_SOURCE#g" \
   "$APPDIR/pi-setup/skylight-server.service" \
   | sudo tee /etc/systemd/system/skylight-server.service >/dev/null

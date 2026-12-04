@@ -24,9 +24,9 @@ COPY server/package.json server/package.json
 COPY web/package.json web/package.json
 RUN pnpm install --frozen-lockfile --filter server --filter web --filter shared
 
-# Source (node_modules excluded via .dockerignore) + production web build.
+# Source (node_modules excluded via .dockerignore) + production web & server builds.
 COPY . .
-RUN pnpm -F web build
+RUN pnpm -F web build && pnpm -F server build
 
 ENV HOST=0.0.0.0 PORT=3000 NODE_ENV=production
 EXPOSE 3000
@@ -37,4 +37,4 @@ VOLUME ["/app/server/data"]
 HEALTHCHECK --interval=30s --timeout=5s --start-period=20s \
   CMD node -e "fetch('http://127.0.0.1:'+(process.env.PORT||3000)+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
 
-CMD ["pnpm", "start"]
+CMD ["node", "server/dist/index.js"]

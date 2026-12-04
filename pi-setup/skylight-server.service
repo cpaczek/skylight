@@ -17,7 +17,7 @@ Environment=AIRCRAFT_JSON_URL=http://localhost:8080/data/aircraft.json
 # Poll the decoder at 2 Hz (it rewrites aircraft.json every 0.5 s): the camera
 # tracker dead-reckons from these fixes, and every second of latency is degrees.
 Environment=POLL_MS=500
-ExecStart=__PNPM__ -F server start
+ExecStart=__NODE__ __APPDIR__/server/dist/index.js
 Restart=always
 RestartSec=3
 

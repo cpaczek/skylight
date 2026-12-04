@@ -10,8 +10,8 @@
     "dev:server": "pnpm -F server dev",
     "dev:web": "pnpm -F web dev",
     "dev:tracker": "pnpm -F tracker dev",
-    "build": "pnpm -F web build",
-    "start": "pnpm -F server start",
+    "build": "pnpm -F web build && pnpm -F server build",
+    "start": "node server/dist/index.js",
     "test": "vitest run",
     "typecheck": "tsc -p shared/tsconfig.json && pnpm -F server typecheck && pnpm -F web typecheck && pnpm -F tracker typecheck"
   },
