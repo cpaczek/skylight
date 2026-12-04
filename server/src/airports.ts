@@ -10,13 +10,39 @@ import { atomicWriteFile } from "./atomic-write.js";
 
 const BASE = "https://davidmegginson.github.io/ourairports-data";
 const MAX_AGE_MS = 30 * 24 * 3600_000;
+const CSV_MEM_TTL_MS = 2 * 60_000;
+const MAX_CITY_CACHE = 500;
 
 interface CsvMemCache {
   mtimeMs: number;
   size: number;
   text: string;
+  timer: ReturnType<typeof setTimeout>;
 }
 const csvMemCache = new Map<string, CsvMemCache>();
+const cityResultCache = new Map<string, string>();
+
+function scheduleCsvEvict(path: string): ReturnType<typeof setTimeout> {
+  const timer = setTimeout(() => {
+    csvMemCache.delete(path);
+  }, CSV_MEM_TTL_MS);
+  timer.unref?.();
+  return timer;
+}
+
+function setCsvMemCache(path: string, mtimeMs: number, size: number, text: string): void {
+  const prev = csvMemCache.get(path);
+  if (prev) clearTimeout(prev.timer);
+  csvMemCache.set(path, { mtimeMs, size, text, timer: scheduleCsvEvict(path) });
+}
+
+function rememberCity(key: string, city: string): void {
+  if (cityResultCache.size >= MAX_CITY_CACHE) {
+    const oldest = cityResultCache.keys().next().value;
+    if (oldest !== undefined) cityResultCache.delete(oldest);
+  }
+  cityResultCache.set(key, city);
+}
 
 async function cachedCsv(dataDir: string, name: string): Promise<string> {
   const dir = join(dataDir, "ourairports");
@@ -33,6 +59,8 @@ async function cachedCsv(dataDir: string, name: string): Promise<string> {
   if (fresh && st) {
     const hit = csvMemCache.get(path);
     if (hit && hit.mtimeMs === st.mtimeMs && hit.size === st.size) {
+      clearTimeout(hit.timer);
+      hit.timer = scheduleCsvEvict(path);
       return hit.text;
     }
   }
@@ -42,9 +70,10 @@ async function cachedCsv(dataDir: string, name: string): Promise<string> {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const text = await res.text();
       await atomicWriteFile(path, text);
+      if (name === "airports.csv") cityResultCache.clear();
       try {
         const s = await stat(path);
-        csvMemCache.set(path, { mtimeMs: s.mtimeMs, size: s.size, text });
+        setCsvMemCache(path, s.mtimeMs, s.size, text);
       } catch {
         /* ignore stat race */
       }
@@ -56,7 +85,7 @@ async function cachedCsv(dataDir: string, name: string): Promise<string> {
   }
   try {
     const text = await readFile(path, "utf8");
-    if (st) csvMemCache.set(path, { mtimeMs: st.mtimeMs, size: st.size, text });
+    if (st) setCsvMemCache(path, st.mtimeMs, st.size, text);
     return text;
   } catch {
     throw new Error("airport database download failed — check the server's internet access");
@@ -177,6 +206,9 @@ export async function lookupAirport(code: string, dataDir: string): Promise<Airp
 export async function lookupCity(code: string, dataDir: string): Promise<string> {
   const q = code.trim().toUpperCase();
   if (!/^[A-Z0-9]{3,4}$/.test(q)) return code;
+  const cacheKey = `${dataDir}\0${q}`;
+  const cached = cityResultCache.get(cacheKey);
+  if (cached !== undefined) return cached;
 
   try {
     const airportsCsv = await cachedCsv(dataDir, "airports.csv");
@@ -195,6 +227,7 @@ export async function lookupCity(code: string, dataDir: string): Promise<string>
         (cIcao >= 0 && r[cIcao] === q) ||
         (cIata >= 0 && r[cIata] === q);
       if (isMatch && cCity >= 0 && r[cCity]) {
+        rememberCity(cacheKey, r[cCity]);
         return r[cCity];
       }
     }
