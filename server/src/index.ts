@@ -163,8 +163,20 @@ async function main(): Promise<void> {
   app.post("/api/config/reset", (_req, res) => res.json(store.reset()));
   app.get("/api/aircraft", (_req, res) => res.json(poller.getSnapshot()));
   app.get("/api/status", (_req, res) => res.json(poller.getStatus()));
-  app.get("/api/tle", async (_req, res) => res.json(await tleStore.get()));
-  app.get("/api/satcat", async (_req, res) => res.json(await satCatStore.get()));
+  app.get("/api/tle", async (_req, res) => {
+    try {
+      res.json(await tleStore.get());
+    } catch {
+      res.status(502).json({ error: "TLE fetch failed" });
+    }
+  });
+  app.get("/api/satcat", async (_req, res) => {
+    try {
+      res.json(await satCatStore.get());
+    } catch {
+      res.status(502).json({ error: "SATCAT fetch failed" });
+    }
+  });
   // Resolve a 3-letter airport code to its city name (for the click-card's
   // route display), a lighter-weight lookup than the full runway geometry.
   app.get("/api/city", async (req, res) => {
@@ -239,6 +251,7 @@ async function main(): Promise<void> {
   poller.start();
   sfoGround.start();
 
+  let stopTelemetry: () => void = () => {};
   server.listen(PORT, HOST, () => {
     console.log(`[server] listening on http://${HOST}:${PORT}`);
     // Report the URL actually in force — a persisted control-panel value beats
@@ -249,7 +262,7 @@ async function main(): Promise<void> {
     );
     console.log(`[server] control panel: http://<this-host>:${PORT}/control`);
     console.log(`[server] host allowlist: ${hostMatcher.describe()}`);
-    startTelemetry({
+    stopTelemetry = startTelemetry({
       store,
       source: SOURCE,
       url: process.env.TELEMETRY_URL,
@@ -257,6 +270,25 @@ async function main(): Promise<void> {
       packageVersion: process.env.npm_package_version,
     });
   });
+
+  let shuttingDown = false;
+  const shutdown = (signal: string): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
+    console.log(`[server] ${signal} — flushing state and shutting down`);
+    stopTelemetry();
+    poller.stop();
+    sfoGround.stop();
+    tleStore.stop();
+    satCatStore.stop();
+    enricher.stop();
+    server.close();
+    const flushed = Promise.allSettled([store.flush(), enricher.flush()]);
+    const bound = new Promise<void>((r) => setTimeout(r, 3000));
+    void Promise.race([flushed, bound]).then(() => process.exit(0));
+  };
+  process.on("SIGTERM", () => shutdown("SIGTERM"));
+  process.on("SIGINT", () => shutdown("SIGINT"));
 }
 
 main().catch((err) => {

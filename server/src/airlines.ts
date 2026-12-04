@@ -2,8 +2,9 @@
 // public airline dataset (Open Database License). Downloaded on first use
 // and cached on disk for a month, same pattern as airports.ts.
 
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { atomicWriteFile } from "./atomic-write.js";
 
 const URL =
   "https://raw.githubusercontent.com/jpatokal/openflights/master/data/airlines.dat";
@@ -23,8 +24,7 @@ async function cachedDat(dataDir: string): Promise<string> {
       const res = await fetch(URL, { signal: AbortSignal.timeout(30_000) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const text = await res.text();
-      await mkdir(dir, { recursive: true });
-      await writeFile(path, text);
+      await atomicWriteFile(path, text);
       return text;
     } catch (e) {
       console.error("[airlines] OpenFlights download failed:", e);

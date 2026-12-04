@@ -2,8 +2,8 @@
 // memory + on disk (so the appliance still has a sky if it boots offline), and
 // refreshes daily. The client computes positions from these with satellite.js.
 
-import { readFile, writeFile, mkdir } from "node:fs/promises";
-import { dirname } from "node:path";
+import { readFile } from "node:fs/promises";
+import { atomicWriteFile } from "./atomic-write.js";
 
 export interface Tle {
   name: string;
@@ -31,6 +31,8 @@ export class TleStore {
   private tles: Tle[] = [];
   private fetchedAt = 0;
   private ttlMs = 24 * 3600_000;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private refreshing: Promise<void> | null = null;
 
   constructor(
     private cachePath: string,
@@ -48,7 +50,15 @@ export class TleStore {
     }
     // Refresh on startup (non-blocking) and then on a daily timer.
     void this.refresh();
-    setInterval(() => void this.refresh(), 6 * 3600_000).unref?.();
+    this.timer = setInterval(() => void this.refresh(), 6 * 3600_000);
+    this.timer.unref?.();
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
   }
 
   async get(): Promise<Tle[]> {
@@ -56,7 +66,15 @@ export class TleStore {
     return this.tles;
   }
 
-  private async refresh(): Promise<void> {
+  private refresh(): Promise<void> {
+    if (this.refreshing) return this.refreshing;
+    this.refreshing = this.doRefresh().finally(() => {
+      this.refreshing = null;
+    });
+    return this.refreshing;
+  }
+
+  private async doRefresh(): Promise<void> {
     try {
       const res = await fetch(this.url, { signal: AbortSignal.timeout(15000) });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
@@ -64,11 +82,9 @@ export class TleStore {
       if (tles.length) {
         this.tles = tles;
         this.fetchedAt = Date.now();
-        await mkdir(dirname(this.cachePath), { recursive: true });
-        await writeFile(
+        await atomicWriteFile(
           this.cachePath,
           JSON.stringify({ at: this.fetchedAt, tles }),
-          "utf8",
         );
         console.log(`[tle] refreshed ${tles.length} satellites`);
       }

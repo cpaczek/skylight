@@ -2,8 +2,8 @@
 // hex -> aircraft type/registration. Cached aggressively and persisted to
 // disk so a restart doesn't re-hammer the free API. One request per new key.
 
-import { readFile, writeFile, mkdir } from "node:fs/promises";
-import { dirname } from "node:path";
+import { readFile } from "node:fs/promises";
+import { atomicWriteFile } from "../atomic-write.js";
 
 const API = "https://api.adsbdb.com/v0";
 
@@ -32,10 +32,18 @@ interface CacheFile {
   aircraft: Record<string, CacheEntry<AircraftInfo>>;
 }
 
+const MAX_CACHE_ENTRIES = 10_000;
+const TRANSIENT_RETRY_MS = 5 * 60_000;
+
 export class RouteEnricher {
-  private cache: CacheFile = { routes: {}, aircraft: {} };
+  private routes = new Map<string, CacheEntry<RouteInfo>>();
+  private aircraft = new Map<string, CacheEntry<AircraftInfo>>();
   private inflight = new Map<string, Promise<void>>();
+  private retryAfter = new Map<string, number>();
+  private rateLimitedUntil = 0;
   private dirty = false;
+  private flushTimer: ReturnType<typeof setInterval> | null = null;
+  private flushInFlight: Promise<void> | null = null;
   private ttlMs: number;
 
   constructor(
@@ -49,12 +57,47 @@ export class RouteEnricher {
     try {
       const raw = await readFile(this.cachePath, "utf8");
       const parsed = JSON.parse(raw) as Partial<CacheFile>;
-      this.cache = { routes: parsed.routes ?? {}, aircraft: parsed.aircraft ?? {} };
+      if (parsed.routes && typeof parsed.routes === "object") {
+        for (const [k, v] of Object.entries(parsed.routes)) {
+          if (v && typeof v.at === "number") this.routes.set(k, v);
+        }
+      }
+      if (parsed.aircraft && typeof parsed.aircraft === "object") {
+        for (const [k, v] of Object.entries(parsed.aircraft)) {
+          if (v && typeof v.at === "number") this.aircraft.set(k, v);
+        }
+      }
+      this.evictOldest(this.routes);
+      this.evictOldest(this.aircraft);
     } catch {
       // first run, no cache yet
     }
     // Persist periodically rather than on every write.
-    setInterval(() => void this.flush(), 15_000).unref?.();
+    this.flushTimer = setInterval(() => void this.flush(), 15_000);
+    this.flushTimer.unref?.();
+  }
+
+  stop(): void {
+    if (this.flushTimer) {
+      clearInterval(this.flushTimer);
+      this.flushTimer = null;
+    }
+  }
+
+  private evictOldest<T>(map: Map<string, CacheEntry<T>>): void {
+    if (map.size <= MAX_CACHE_ENTRIES) return;
+    const excess = map.size - MAX_CACHE_ENTRIES;
+    let removed = 0;
+    for (const k of map.keys()) {
+      map.delete(k);
+      if (++removed >= excess) break;
+    }
+  }
+
+  private setCache<T>(map: Map<string, CacheEntry<T>>, key: string, entry: CacheEntry<T>): void {
+    map.delete(key); // refresh insertion order
+    map.set(key, entry);
+    this.evictOldest(map);
   }
 
   private fresh<T>(e: CacheEntry<T> | undefined, now: number): boolean {
@@ -69,27 +112,57 @@ export class RouteEnricher {
   ): { route?: RouteInfo; aircraft?: AircraftInfo } {
     const out: { route?: RouteInfo; aircraft?: AircraftInfo } = {};
 
-    const ac = this.cache.aircraft[hex];
+    const ac = this.aircraft.get(hex);
     if (this.fresh(ac, now)) out.aircraft = ac!.data ?? undefined;
     else this.fetchAircraft(hex);
 
     if (callsign) {
       const cs = callsign.trim().toUpperCase();
-      const r = this.cache.routes[cs];
+      const r = this.routes.get(cs);
       if (this.fresh(r, now)) out.route = r!.data ?? undefined;
       else this.fetchRoute(cs);
     }
     return out;
   }
 
+  private canFetch(key: string): boolean {
+    if (this.inflight.has(key)) return false;
+    const now = Date.now();
+    if (now < this.rateLimitedUntil) return false;
+    const until = this.retryAfter.get(key);
+    if (until !== undefined) {
+      if (now < until) return false;
+      this.retryAfter.delete(key);
+    }
+    return true;
+  }
+
+  private noteTransient(key: string, status?: number): void {
+    const now = Date.now();
+    if (status === 429) {
+      this.rateLimitedUntil = Math.max(this.rateLimitedUntil, now + TRANSIENT_RETRY_MS);
+      return;
+    }
+    if (this.retryAfter.size >= MAX_CACHE_ENTRIES) {
+      const oldest = this.retryAfter.keys().next().value;
+      if (oldest !== undefined) this.retryAfter.delete(oldest);
+    }
+    this.retryAfter.set(key, now + TRANSIENT_RETRY_MS);
+  }
+
   private fetchRoute(cs: string): void {
     const key = "r:" + cs;
-    if (this.inflight.has(key)) return;
+    if (!this.canFetch(key)) return;
     const p = (async () => {
       try {
         const res = await fetch(`${API}/callsign/${encodeURIComponent(cs)}`, {
           signal: AbortSignal.timeout(8000),
         });
+        if (!res.ok && res.status !== 404) {
+          // Transient 429/5xx: back off in memory without poisoning the 12 h cache.
+          this.noteTransient(key, res.status);
+          return;
+        }
         let data: RouteInfo | null = null;
         if (res.ok) {
           const json: any = await res.json();
@@ -108,10 +181,10 @@ export class RouteEnricher {
             };
           }
         }
-        this.cache.routes[cs] = { data, at: Date.now() };
+        this.setCache(this.routes, cs, { data, at: Date.now() });
         this.dirty = true;
       } catch {
-        // leave uncached so we retry later
+        this.noteTransient(key);
       } finally {
         this.inflight.delete(key);
       }
@@ -121,12 +194,16 @@ export class RouteEnricher {
 
   private fetchAircraft(hex: string): void {
     const key = "a:" + hex;
-    if (this.inflight.has(key)) return;
+    if (!this.canFetch(key)) return;
     const p = (async () => {
       try {
         const res = await fetch(`${API}/aircraft/${encodeURIComponent(hex)}`, {
           signal: AbortSignal.timeout(8000),
         });
+        if (!res.ok && res.status !== 404) {
+          this.noteTransient(key, res.status);
+          return;
+        }
         let data: AircraftInfo | null = null;
         if (res.ok) {
           const json: any = await res.json();
@@ -138,10 +215,10 @@ export class RouteEnricher {
             };
           }
         }
-        this.cache.aircraft[hex] = { data, at: Date.now() };
+        this.setCache(this.aircraft, hex, { data, at: Date.now() });
         this.dirty = true;
       } catch {
-        // retry later
+        this.noteTransient(key);
       } finally {
         this.inflight.delete(key);
       }
@@ -149,14 +226,29 @@ export class RouteEnricher {
     this.inflight.set(key, p);
   }
 
-  private async flush(): Promise<void> {
-    if (!this.dirty) return;
-    this.dirty = false;
-    try {
-      await mkdir(dirname(this.cachePath), { recursive: true });
-      await writeFile(this.cachePath, JSON.stringify(this.cache), "utf8");
-    } catch {
-      this.dirty = true; // try again next tick
-    }
+  flush(): Promise<void> {
+    if (this.flushInFlight) return this.flushInFlight;
+    if (!this.dirty) return Promise.resolve();
+    const run = (async () => {
+      try {
+        while (this.dirty) {
+          this.dirty = false;
+          const payload = JSON.stringify({
+            routes: Object.fromEntries(this.routes),
+            aircraft: Object.fromEntries(this.aircraft),
+          });
+          try {
+            await atomicWriteFile(this.cachePath, payload);
+          } catch {
+            this.dirty = true; // try again next tick
+            break;
+          }
+        }
+      } finally {
+        this.flushInFlight = null;
+      }
+    })();
+    this.flushInFlight = run;
+    return run;
   }
 }
