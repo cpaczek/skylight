@@ -221,9 +221,21 @@ export class Renderer {
 
   // Sky layer state.
   private tles: Tle[] = [];
+  private tlesVersion = 0;
   private sky: Sky = { stars: [], sats: [], planets: [] };
-  private skyComputedAt = 0;
-  private skyOffsetUsed = NaN;
+  private staticSkyComputedAt = -Infinity;
+  private staticSkyQueryKey = "";
+  private staticSkyVersion = 0;
+  private satsComputedAt = -Infinity;
+  private satsQueryKey = "";
+
+  // Offscreen cache for static/slow backdrop layers (background fill, stars,
+  // constellations, sun/moon/planets, range rings, compass, airport runways).
+  // Rebuilt only when resized, config changes, or the 10 s static sky ticks.
+  private bgCanvas: HTMLCanvasElement | null = null;
+  private bgCtx: CanvasRenderingContext2D | null = null;
+  private backdropKey = "";
+  private staticSkyLabelBoxes: { x: number; y: number; w: number; h: number }[] = [];
 
   /** When the source went down (rAF clock), null while healthy. While down,
    *  the staleness clock pauses so a transient fetch failure doesn't wipe the
@@ -328,13 +340,26 @@ export class Renderer {
   private async fetchTles(): Promise<void> {
     try {
       const res = await fetch("/api/tle");
-      if (res.ok) this.tles = (await res.json()) as Tle[];
+      if (res.ok) {
+        this.tles = (await res.json()) as Tle[];
+        this.tlesVersion++;
+      }
     } catch {
       /* keep whatever we had */
     }
   }
   stop(): void {
-    cancelAnimationFrame(this.raf);
+    if (this.raf && typeof cancelAnimationFrame === "function") {
+      cancelAnimationFrame(this.raf);
+      this.raf = 0;
+    }
+    if (this.bgCanvas) {
+      this.bgCanvas.width = 0;
+      this.bgCanvas.height = 0;
+      this.bgCanvas = null;
+      this.bgCtx = null;
+      this.backdropKey = "";
+    }
   }
 
   resize(): void {
@@ -344,6 +369,7 @@ export class Renderer {
     this.canvas.width = Math.round(this.w * this.dpr);
     this.canvas.height = Math.round(this.h * this.dpr);
     this.ctx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+    this.backdropKey = "";
   }
 
   /** Source health from server status messages. */
@@ -454,7 +480,6 @@ export class Renderer {
 
   private draw(): void {
     const cfg = this.getConfig();
-    const ctx = this.ctx;
     const now = performance.now();
     const frameDt = this.prevFrame ? (now - this.prevFrame) / 1000 : 0.016;
     this.prevFrame = now;
@@ -464,9 +489,6 @@ export class Renderer {
     if (this.canvas.clientWidth !== this.w || this.canvas.clientHeight !== this.h) {
       this.resize();
     }
-
-    ctx.fillStyle = cfg.palette.bg;
-    ctx.fillRect(0, 0, this.w, this.h);
 
     const pxPerM = pxPerMeter(this.w, this.h, cfg.radiusMiles);
     const proj: ProjOpts = {
@@ -480,9 +502,8 @@ export class Renderer {
 
     this.satPickables = [];
     this.updateSky(cfg, now);
-    this.drawSky(cfg, proj);
-    this.drawOverlays(cfg, proj);
-    if (cfg.showAirport) this.drawAirport(cfg, proj);
+    this.drawBackdrop(cfg, proj);
+    this.drawSatellites(cfg, proj);
 
     const tt = now - RENDER_DELAY_MS;
     const visible: Visible[] = [];
@@ -773,25 +794,146 @@ export class Renderer {
 
   // --- sky layer (sun / moon / stars / satellites) ---
   private updateSky(cfg: Config, now: number): void {
-    const want =
-      cfg.showStars || cfg.showSun || cfg.showMoon || cfg.showSatellites || cfg.showPlanets;
-    if (!want) {
-      this.sky = { stars: [], sats: [], planets: [] };
+    const wantStatic = cfg.showStars || cfg.showSun || cfg.showMoon || cfg.showPlanets;
+    const staticKey = wantStatic
+      ? `${cfg.centerLat},${cfg.centerLon},${cfg.skyTimeOffsetMin},${cfg.starMagLimit},${+cfg.showStars},${+cfg.showSun},${+cfg.showMoon},${+cfg.showPlanets}`
+      : "";
+    if (!wantStatic) {
+      if (this.staticSkyQueryKey !== "") {
+        this.sky = { ...this.sky, sun: undefined, moon: undefined, stars: [], planets: [] };
+        this.staticSkyQueryKey = "";
+        this.staticSkyVersion++;
+      }
+    } else if (staticKey !== this.staticSkyQueryKey || now - this.staticSkyComputedAt >= 10_000) {
+      this.staticSkyComputedAt = now;
+      this.staticSkyQueryKey = staticKey;
+      const date = new Date(Date.now() + cfg.skyTimeOffsetMin * 60000);
+      const computed = computeSky(date, cfg.centerLat, cfg.centerLon, {
+        sun: cfg.showSun,
+        moon: cfg.showMoon,
+        stars: cfg.showStars,
+        satellites: false,
+        planets: cfg.showPlanets,
+        magLimit: cfg.starMagLimit,
+        tles: [],
+      });
+      this.sky = {
+        ...this.sky,
+        sun: computed.sun,
+        moon: computed.moon,
+        stars: computed.stars,
+        planets: computed.planets,
+      };
+      this.staticSkyVersion++;
+    }
+
+    if (!cfg.showSatellites) {
+      if (this.sky.sats.length) this.sky = { ...this.sky, sats: [] };
+      this.satsQueryKey = "";
       return;
     }
-    if (now - this.skyComputedAt < 300 && this.skyOffsetUsed === cfg.skyTimeOffsetMin) return;
-    this.skyComputedAt = now;
-    this.skyOffsetUsed = cfg.skyTimeOffsetMin;
-    const date = new Date(Date.now() + cfg.skyTimeOffsetMin * 60000);
-    this.sky = computeSky(date, cfg.centerLat, cfg.centerLon, {
-      sun: cfg.showSun,
-      moon: cfg.showMoon,
-      stars: cfg.showStars,
-      satellites: cfg.showSatellites,
-      planets: cfg.showPlanets,
-      magLimit: cfg.starMagLimit,
-      tles: this.tles,
-    });
+    const satsKey = `${cfg.centerLat},${cfg.centerLon},${cfg.skyTimeOffsetMin},${this.tlesVersion}`;
+    if (satsKey !== this.satsQueryKey || now - this.satsComputedAt >= 300) {
+      this.satsComputedAt = now;
+      this.satsQueryKey = satsKey;
+      const date = new Date(Date.now() + cfg.skyTimeOffsetMin * 60000);
+      const computed = computeSky(date, cfg.centerLat, cfg.centerLon, {
+        sun: false,
+        moon: false,
+        stars: false,
+        satellites: true,
+        planets: false,
+        magLimit: cfg.starMagLimit,
+        tles: this.tles,
+      });
+      this.sky = { ...this.sky, sats: computed.sats };
+    }
+  }
+
+  private computeBackdropKey(cfg: Config): string {
+    return [
+      this.w,
+      this.h,
+      this.dpr,
+      this.staticSkyVersion,
+      cfg.palette.bg,
+      cfg.palette.grid,
+      cfg.palette.text,
+      cfg.brightness,
+      cfg.fonts.label,
+      cfg.fonts.mono,
+      cfg.centerLat,
+      cfg.centerLon,
+      cfg.radiusMiles,
+      cfg.rotationDeg,
+      +cfg.mirrorX,
+      +cfg.mirrorY,
+      cfg.labelRotationDeg,
+      cfg.projectionMode,
+      cfg.distanceUnit,
+      +cfg.rangeRings,
+      +cfg.compass,
+      +cfg.showAirport,
+      cfg.showAirport ? JSON.stringify(cfg.airport) : "",
+      +cfg.showStars,
+      +cfg.showSun,
+      +cfg.showMoon,
+      +cfg.showPlanets,
+      cfg.starMagLimit,
+      cfg.starLabelMagLimit,
+      cfg.showStars ? JSON.stringify(cfg.constellations) : "",
+    ].join("|");
+  }
+
+  private ensureBackdropCanvas(): boolean {
+    const bw = Math.round(this.w * this.dpr);
+    const bh = Math.round(this.h * this.dpr);
+    if (bw <= 0 || bh <= 0) return false;
+    if (!this.bgCanvas) {
+      if (typeof document === "undefined" || typeof document.createElement !== "function") {
+        return false;
+      }
+      const c = document.createElement("canvas");
+      const ctx = c.getContext("2d");
+      if (!ctx) return false;
+      this.bgCanvas = c;
+      this.bgCtx = ctx;
+    }
+    if (this.bgCanvas.width !== bw || this.bgCanvas.height !== bh) {
+      this.bgCanvas.width = bw;
+      this.bgCanvas.height = bh;
+      this.backdropKey = "";
+    }
+    return this.bgCtx !== null;
+  }
+
+  private renderBackdropLayers(cfg: Config, proj: ProjOpts): void {
+    const ctx = this.ctx;
+    ctx.fillStyle = cfg.palette.bg;
+    ctx.fillRect(0, 0, this.w, this.h);
+    this.drawStaticSky(cfg, proj);
+    this.drawOverlays(cfg, proj);
+    if (cfg.showAirport) this.drawAirport(cfg, proj);
+  }
+
+  private drawBackdrop(cfg: Config, proj: ProjOpts): void {
+    if (!this.ensureBackdropCanvas() || !this.bgCanvas || !this.bgCtx) {
+      this.renderBackdropLayers(cfg, proj);
+      return;
+    }
+    const key = this.computeBackdropKey(cfg);
+    if (key !== this.backdropKey) {
+      const prevCtx = this.ctx;
+      this.ctx = this.bgCtx;
+      try {
+        this.bgCtx.setTransform(this.dpr, 0, 0, this.dpr, 0, 0);
+        this.renderBackdropLayers(cfg, proj);
+      } finally {
+        this.ctx = prevCtx;
+      }
+      this.backdropKey = key;
+    }
+    this.ctx.drawImage(this.bgCanvas, 0, 0, this.w, this.h);
   }
 
   /** Place an (azimuth, altitude) sky point on the field. Zenith=center, horizon=edge. */
@@ -799,7 +941,7 @@ export class Renderer {
     return projectSkyPoint(az, alt, proj, this.horizonM(cfg));
   }
 
-  private drawSky(cfg: Config, proj: ProjOpts): void {
+  private drawStaticSky(cfg: Config, proj: ProjOpts): void {
     const ctx = this.ctx;
     const b = cfg.brightness;
     const skyLabels: SkyLabelEntry[] = [];
@@ -825,13 +967,13 @@ export class Renderer {
       }
       ctx.restore();
 
-      // Stars themselves, sized + twinkling by magnitude.
+      // Stars themselves, sized by magnitude (baked into the static backdrop
+      // canvas so bright stars don't trigger per-frame shadowBlur work on Pi GPUs).
       for (const s of this.sky.stars) {
         const p = pts.get(s.id!)!;
         const mag = s.mag ?? 2;
         const size = starDrawSize(mag);
-        const tw = 0.78 + 0.22 * Math.sin(this.frameT * 3 + s.az);
-        const a = clamp01((2.8 - mag) / 3) * b * tw;
+        const a = clamp01((2.8 - mag) / 3) * b * 0.9;
         ctx.beginPath();
         ctx.arc(p.x, p.y, size, 0, Math.PI * 2);
         ctx.fillStyle = `rgba(214,224,255,${a})`;
@@ -890,54 +1032,61 @@ export class Renderer {
       }
     }
 
-    if (cfg.showSatellites && this.sky.sats.length) {
-      for (const sat of this.sky.sats) {
-        const p = this.projectSky(sat.az, sat.alt, cfg, proj);
-        const iss = sat.kind === "iss";
-        const satId = sat.noradId ?? sat.name ?? `${sat.az.toFixed(1)},${sat.alt.toFixed(1)}`;
-        const isActive = satId === this.hoveredId || satId === this.selectedId;
+    this.staticSkyLabelBoxes = skyLabels.length ? this.placeSkyLabels(skyLabels, cfg) : [];
+  }
 
-        this.satPickables.push({ id: satId, kind: "satellite", x: p.x, y: p.y, sat });
+  private drawSatellites(cfg: Config, proj: ProjOpts): void {
+    if (!cfg.showSatellites || !this.sky.sats.length) return;
+    const ctx = this.ctx;
+    const b = cfg.brightness;
+    const satLabels: SkyLabelEntry[] = [];
 
-        const baseSize = iss ? 3 : 1.6;
-        const hoverMul = this.easedScale(satId, isActive);
-        const size = baseSize * hoverMul;
-        const dotColor = isActive ? "255,255,255" : iss ? "140,255,214" : "170,205,255";
+    for (const sat of this.sky.sats) {
+      const p = this.projectSky(sat.az, sat.alt, cfg, proj);
+      const iss = sat.kind === "iss";
+      const satId = sat.noradId ?? sat.name ?? `${sat.az.toFixed(1)},${sat.alt.toFixed(1)}`;
+      const isActive = satId === this.hoveredId || satId === this.selectedId;
 
-        ctx.beginPath();
-        ctx.arc(p.x, p.y, size, 0, Math.PI * 2);
-        ctx.fillStyle = `rgba(${dotColor},${(iss || isActive ? 0.95 : 0.65) * b})`;
-        if (iss || isActive) {
-          ctx.shadowColor = `rgba(${dotColor},${b})`;
-          ctx.shadowBlur = isActive ? 12 : 10;
-        }
-        ctx.fill();
-        ctx.shadowBlur = 0;
+      this.satPickables.push({ id: satId, kind: "satellite", x: p.x, y: p.y, sat });
 
-        const labelColor = isActive ? "#FFFFFF" : iss ? "#8CFFD6" : "#AEB6C6";
-        if (iss) {
-          skyLabels.push({
-            p,
-            name: "ISS",
-            color: labelColor,
-            size,
-            alpha: 0.9 * b,
-            priority: -1,
-          });
-        } else if (cfg.satelliteLabels && sat.name) {
-          skyLabels.push({
-            p,
-            name: sat.name,
-            color: labelColor,
-            size,
-            alpha: 0.6 * b,
-            priority: 5,
-          });
-        }
+      const baseSize = iss ? 3 : 1.6;
+      const hoverMul = this.easedScale(satId, isActive);
+      const size = baseSize * hoverMul;
+      const dotColor = isActive ? "255,255,255" : iss ? "140,255,214" : "170,205,255";
+
+      ctx.beginPath();
+      ctx.arc(p.x, p.y, size, 0, Math.PI * 2);
+      ctx.fillStyle = `rgba(${dotColor},${(iss || isActive ? 0.95 : 0.65) * b})`;
+      if (iss || isActive) {
+        ctx.shadowColor = `rgba(${dotColor},${b})`;
+        ctx.shadowBlur = isActive ? 12 : 10;
+      }
+      ctx.fill();
+      ctx.shadowBlur = 0;
+
+      const labelColor = isActive ? "#FFFFFF" : iss ? "#8CFFD6" : "#AEB6C6";
+      if (iss) {
+        satLabels.push({
+          p,
+          name: "ISS",
+          color: labelColor,
+          size,
+          alpha: 0.9 * b,
+          priority: -1,
+        });
+      } else if (cfg.satelliteLabels && sat.name) {
+        satLabels.push({
+          p,
+          name: sat.name,
+          color: labelColor,
+          size,
+          alpha: 0.6 * b,
+          priority: 5,
+        });
       }
     }
 
-    if (skyLabels.length) this.placeSkyLabels(skyLabels, cfg);
+    if (satLabels.length) this.placeSkyLabels(satLabels, cfg, this.staticSkyLabelBoxes);
   }
 
   private drawSun(p: Point, b: number): void {
@@ -1076,8 +1225,12 @@ export class Renderer {
   }
 
   /** Place sky-object labels so they never overlap each other. */
-  private placeSkyLabels(entries: SkyLabelEntry[], cfg: Config): void {
-    const placed: { x: number; y: number; w: number; h: number }[] = [];
+  private placeSkyLabels(
+    entries: SkyLabelEntry[],
+    cfg: Config,
+    initialPlaced: { x: number; y: number; w: number; h: number }[] = [],
+  ): { x: number; y: number; w: number; h: number }[] {
+    const placed: { x: number; y: number; w: number; h: number }[] = [...initialPlaced];
     const onScreen = (b: { x: number; y: number; w: number; h: number }) =>
       b.x >= 6 && b.x + b.w <= this.w - 6 && b.y >= 6 && b.y + b.h <= this.h - 6;
 
@@ -1112,6 +1265,7 @@ export class Renderer {
       }
       this.skyLabel(chosen.anchor, entry.name, cfg, entry.alpha, entry.color, chosen.align);
     }
+    return placed;
   }
 
   // --- window to elsewhere: faint arc toward destination ---
