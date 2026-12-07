@@ -4,8 +4,8 @@
 // the result on disk. Used to label a clicked satellite with real
 // classification and launch info rather than guessing from its name.
 
-import { readFile, writeFile, mkdir } from "node:fs/promises";
-import { dirname } from "node:path";
+import { readFile } from "node:fs/promises";
+import { atomicWriteFile } from "./atomic-write.js";
 
 const GROUPS: Record<string, string> = {
   "stations": "Space station",
@@ -69,6 +69,8 @@ export class SatCatStore {
   private entries = new Map<string, SatCatEntry>();
   private fetchedAt = 0;
   private ttlMs = 12 * 3600_000;
+  private timer: ReturnType<typeof setInterval> | null = null;
+  private refreshing: Promise<void> | null = null;
 
   constructor(private cachePath: string) {}
 
@@ -82,7 +84,15 @@ export class SatCatStore {
       /* first run */
     }
     void this.refresh();
-    setInterval(() => void this.refresh(), 6 * 3600_000).unref?.();
+    this.timer = setInterval(() => void this.refresh(), 6 * 3600_000);
+    this.timer.unref?.();
+  }
+
+  stop(): void {
+    if (this.timer) {
+      clearInterval(this.timer);
+      this.timer = null;
+    }
   }
 
   async get(): Promise<SatCatEntry[]> {
@@ -93,21 +103,35 @@ export class SatCatStore {
   private async fetchCategories(): Promise<Map<string, string> | null> {
     const byId = new Map<string, string>();
     let anySuccess = false;
-    for (const [group, label] of Object.entries(GROUPS)) {
-      try {
-        const url = `https://celestrak.org/NORAD/elements/gp.php?GROUP=${group}&FORMAT=tle`;
-        const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
-        if (!res.ok) continue;
-        const text = await res.text();
-        const lines = text.split(/\r?\n/).map((l) => l.trimEnd()).filter((l) => l.length);
-        for (const line of lines) {
-          if (!line.startsWith("1 ")) continue;
-          const id = extractNoradId(line);
-          if (id && !byId.has(id)) byId.set(id, label);
-        }
+    const pairs = Object.entries(GROUPS);
+    const BATCH = 4;
+    for (let i = 0; i < pairs.length; i += BATCH) {
+      const results = await Promise.all(
+        pairs.slice(i, i + BATCH).map(async ([group, label]) => {
+          try {
+            const url = `https://celestrak.org/NORAD/elements/gp.php?GROUP=${group}&FORMAT=tle`;
+            const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
+            if (!res.ok) return null;
+            const text = await res.text();
+            const lines = text.split(/\r?\n/).map((l) => l.trimEnd()).filter((l) => l.length);
+            const ids: string[] = [];
+            for (const line of lines) {
+              if (!line.startsWith("1 ")) continue;
+              const id = extractNoradId(line);
+              if (id) ids.push(id);
+            }
+            return { label, ids };
+          } catch {
+            return null;
+          }
+        }),
+      );
+      for (const r of results) {
+        if (!r) continue;
         anySuccess = true;
-      } catch {
-        /* skip this group */
+        for (const id of r.ids) {
+          if (!byId.has(id)) byId.set(id, r.label);
+        }
       }
     }
     return anySuccess ? byId : null;
@@ -145,36 +169,47 @@ export class SatCatStore {
     }
   }
 
-  private async refresh(): Promise<void> {
-    const [categories, launchInfo] = await Promise.all([
-      this.fetchCategories(),
-      this.fetchLaunchInfo(),
-    ]);
-    if (!categories && !launchInfo) {
-      console.error("[satcat] refresh failed entirely (using cache)");
-      return;
-    }
+  private refresh(): Promise<void> {
+    if (this.refreshing) return this.refreshing;
+    this.refreshing = this.doRefresh().finally(() => {
+      this.refreshing = null;
+    });
+    return this.refreshing;
+  }
 
-    const merged = new Map<string, SatCatEntry>();
-    const ids = new Set<string>([
-      ...(categories?.keys() ?? []),
-      ...(launchInfo?.keys() ?? []),
-    ]);
-    for (const id of ids) {
-      const prev = this.entries.get(id);
-      merged.set(id, {
-        noradId: id,
-        category: categories?.get(id) ?? prev?.category ?? "Satellite",
-        launchDate: launchInfo?.get(id)?.launchDate ?? prev?.launchDate,
-        owner: launchInfo?.get(id)?.owner ?? prev?.owner,
-      });
-    }
+  private async doRefresh(): Promise<void> {
+    try {
+      const [categories, launchInfo] = await Promise.all([
+        this.fetchCategories(),
+        this.fetchLaunchInfo(),
+      ]);
+      if (!categories && !launchInfo) {
+        console.error("[satcat] refresh failed entirely (using cache)");
+        return;
+      }
 
-    this.entries = merged;
-    this.fetchedAt = Date.now();
-    const entries = [...merged.values()];
-    await mkdir(dirname(this.cachePath), { recursive: true });
-    await writeFile(this.cachePath, JSON.stringify({ at: this.fetchedAt, entries }), "utf8");
-    console.log(`[satcat] refreshed ${entries.length} satellites (categories + launch info)`);
+      const merged = new Map<string, SatCatEntry>();
+      const ids = new Set<string>([
+        ...(categories?.keys() ?? []),
+        ...(launchInfo?.keys() ?? []),
+      ]);
+      for (const id of ids) {
+        const prev = this.entries.get(id);
+        merged.set(id, {
+          noradId: id,
+          category: categories?.get(id) ?? prev?.category ?? "Satellite",
+          launchDate: launchInfo?.get(id)?.launchDate ?? prev?.launchDate,
+          owner: launchInfo?.get(id)?.owner ?? prev?.owner,
+        });
+      }
+
+      this.entries = merged;
+      this.fetchedAt = Date.now();
+      const entries = [...merged.values()];
+      await atomicWriteFile(this.cachePath, JSON.stringify({ at: this.fetchedAt, entries }));
+      console.log(`[satcat] refreshed ${entries.length} satellites (categories + launch info)`);
+    } catch (err) {
+      console.error("[satcat] cache write failed:", err instanceof Error ? err.message : err);
+    }
   }
 }

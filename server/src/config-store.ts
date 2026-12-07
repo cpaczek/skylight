@@ -1,9 +1,9 @@
 // Persisted config store. Loads config.json (merged onto defaults), applies
 // patches, persists to disk, and notifies subscribers (the WS hub).
 
-import { readFile, writeFile, mkdir } from "node:fs/promises";
-import { dirname } from "node:path";
+import { readFile } from "node:fs/promises";
 import { DEFAULT_CONFIG, mergeConfig, type Config } from "@shared/index.js";
+import { atomicWriteFile } from "./atomic-write.js";
 
 type Listener = (config: Config) => void;
 /** Config fields the control panel lets you point at an arbitrary host. */
@@ -47,6 +47,8 @@ export class ConfigStore {
   private config: Config;
   private listeners = new Set<Listener>();
   private saveTimer: ReturnType<typeof setTimeout> | null = null;
+  private saveInFlight: Promise<void> | null = null;
+  private dirty = false;
 
   constructor(
     private path: string,
@@ -100,17 +102,47 @@ export class ConfigStore {
     for (const fn of this.listeners) fn(this.config);
   }
 
-  private scheduleSave(): void {
-    if (this.saveTimer) clearTimeout(this.saveTimer);
-    this.saveTimer = setTimeout(() => void this.save(), 400);
+  /** Flush any pending debounced save to disk (for clean shutdown). */
+  async flush(): Promise<void> {
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    if (this.dirty || this.saveInFlight) {
+      await this.triggerSave();
+    }
   }
 
-  private async save(): Promise<void> {
-    try {
-      await mkdir(dirname(this.path), { recursive: true });
-      await writeFile(this.path, JSON.stringify(this.config, null, 2), "utf8");
-    } catch (err) {
-      console.error("[config] save failed:", err);
-    }
+  private scheduleSave(): void {
+    this.dirty = true;
+    if (this.saveTimer) clearTimeout(this.saveTimer);
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      void this.triggerSave();
+    }, 400);
+  }
+
+  private triggerSave(): Promise<void> {
+    if (this.saveInFlight) return this.saveInFlight;
+    if (!this.dirty) return Promise.resolve();
+    const run = (async () => {
+      try {
+        while (this.dirty) {
+          this.dirty = false;
+          const snapshot = JSON.stringify(this.config, null, 2);
+          try {
+            await atomicWriteFile(this.path, snapshot);
+          } catch (err) {
+            this.dirty = true;
+            console.error("[config] save failed:", err);
+            break;
+          }
+        }
+      } finally {
+        this.saveInFlight = null;
+      }
+    })();
+    this.saveInFlight = run;
+    return run;
   }
 }
