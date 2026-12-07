@@ -65,32 +65,63 @@ function parseCsvLine(line: string): string[] {
   return out;
 }
 
+export interface SatCatOptions {
+  /** When provided and non-empty, only retain SATCAT entries for these NORAD
+   *  IDs (e.g. the ~170 visual satellites in TleStore) instead of keeping all
+   *  ~62,000 cataloged objects in server + browser RAM. */
+  getAllowedIds?: () => Set<string>;
+  /** Optional promise to await before the initial background refresh so cold
+   *  boots already know the active NORAD IDs. */
+  waitForIds?: () => Promise<void>;
+}
+
 export class SatCatStore {
   private entries = new Map<string, SatCatEntry>();
   private fetchedAt = 0;
   private ttlMs = 12 * 3600_000;
 
-  constructor(private cachePath: string) {}
+  constructor(
+    private cachePath: string,
+    private opts: SatCatOptions = {},
+  ) {}
+
+  private allowedIds(): Set<string> | null {
+    const ids = this.opts.getAllowedIds?.();
+    return ids && ids.size > 0 ? ids : null;
+  }
 
   async load(): Promise<void> {
     try {
       const raw = await readFile(this.cachePath, "utf8");
       const parsed = JSON.parse(raw) as { at: number; entries: SatCatEntry[] };
-      this.entries = new Map(parsed.entries.map((e) => [e.noradId, e]));
+      const allowed = this.allowedIds();
+      const list = allowed
+        ? (parsed.entries ?? []).filter((e) => allowed.has(e.noradId))
+        : (parsed.entries ?? []);
+      this.entries = new Map(list.map((e) => [e.noradId, e]));
       this.fetchedAt = parsed.at ?? 0;
     } catch {
       /* first run */
     }
-    void this.refresh();
+    const startRefresh = () => {
+      void this.refresh();
+    };
+    if (this.opts.waitForIds) {
+      void this.opts.waitForIds().then(startRefresh, startRefresh);
+    } else {
+      startRefresh();
+    }
     setInterval(() => void this.refresh(), 6 * 3600_000).unref?.();
   }
 
   async get(): Promise<SatCatEntry[]> {
-    if (Date.now() - this.fetchedAt > this.ttlMs) await this.refresh();
+    if (this.entries.size === 0 || Date.now() - this.fetchedAt > this.ttlMs) {
+      await this.refresh();
+    }
     return [...this.entries.values()];
   }
 
-  private async fetchCategories(): Promise<Map<string, string> | null> {
+  private async fetchCategories(allowed: Set<string> | null): Promise<Map<string, string> | null> {
     const byId = new Map<string, string>();
     let anySuccess = false;
     for (const [group, label] of Object.entries(GROUPS)) {
@@ -99,11 +130,17 @@ export class SatCatStore {
         const res = await fetch(url, { signal: AbortSignal.timeout(15000) });
         if (!res.ok) continue;
         const text = await res.text();
-        const lines = text.split(/\r?\n/).map((l) => l.trimEnd()).filter((l) => l.length);
-        for (const line of lines) {
-          if (!line.startsWith("1 ")) continue;
-          const id = extractNoradId(line);
-          if (id && !byId.has(id)) byId.set(id, label);
+        let pos = 0;
+        while (pos < text.length) {
+          let nl = text.indexOf("\n", pos);
+          if (nl < 0) nl = text.length;
+          let end = nl;
+          if (end > pos && text.charCodeAt(end - 1) === 13) end--;
+          if (end - pos > 2 && text.charCodeAt(pos) === 49 && text.charCodeAt(pos + 1) === 32) {
+            const id = extractNoradId(text.slice(pos, end));
+            if (id && (!allowed || allowed.has(id)) && !byId.has(id)) byId.set(id, label);
+          }
+          pos = nl + 1;
         }
         anySuccess = true;
       } catch {
@@ -113,30 +150,42 @@ export class SatCatStore {
     return anySuccess ? byId : null;
   }
 
-  private async fetchLaunchInfo(): Promise<Map<string, { launchDate?: string; owner?: string }> | null> {
+  private async fetchLaunchInfo(
+    allowed: Set<string> | null,
+  ): Promise<Map<string, { launchDate?: string; owner?: string }> | null> {
     try {
       const res = await fetch("https://celestrak.org/pub/satcat.csv", {
         signal: AbortSignal.timeout(30000),
       });
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const text = await res.text();
-      const lines = text.split(/\r?\n/).filter((l) => l.length);
-      const header = parseCsvLine(lines[0]);
+      let nl = text.indexOf("\n");
+      if (nl < 0) return null;
+      const header = parseCsvLine(text.slice(0, nl).trimEnd());
       const cId = header.indexOf("NORAD_CAT_ID");
       const cOwner = header.indexOf("OWNER");
       const cLaunch = header.indexOf("LAUNCH_DATE");
       if (cId < 0) return null;
 
       const out = new Map<string, { launchDate?: string; owner?: string }>();
-      for (let i = 1; i < lines.length; i++) {
-        const r = parseCsvLine(lines[i]);
-        const id = r[cId];
-        if (!id) continue;
-        const ownerCode = cOwner >= 0 ? r[cOwner] : undefined;
-        out.set(id, {
-          launchDate: cLaunch >= 0 && r[cLaunch] ? r[cLaunch] : undefined,
-          owner: ownerCode ? OWNER_NAMES[ownerCode] ?? ownerCode : undefined,
-        });
+      let pos = nl + 1;
+      while (pos < text.length) {
+        nl = text.indexOf("\n", pos);
+        if (nl < 0) nl = text.length;
+        let end = nl;
+        if (end > pos && text.charCodeAt(end - 1) === 13) end--;
+        if (end > pos) {
+          const r = parseCsvLine(text.slice(pos, end));
+          const id = r[cId];
+          if (id && (!allowed || allowed.has(id))) {
+            const ownerCode = cOwner >= 0 ? r[cOwner] : undefined;
+            out.set(id, {
+              launchDate: cLaunch >= 0 && r[cLaunch] ? r[cLaunch] : undefined,
+              owner: ownerCode ? OWNER_NAMES[ownerCode] ?? ownerCode : undefined,
+            });
+          }
+        }
+        pos = nl + 1;
       }
       return out;
     } catch (e) {
@@ -146,9 +195,10 @@ export class SatCatStore {
   }
 
   private async refresh(): Promise<void> {
+    const allowed = this.allowedIds();
     const [categories, launchInfo] = await Promise.all([
-      this.fetchCategories(),
-      this.fetchLaunchInfo(),
+      this.fetchCategories(allowed),
+      this.fetchLaunchInfo(allowed),
     ]);
     if (!categories && !launchInfo) {
       console.error("[satcat] refresh failed entirely (using cache)");
@@ -161,6 +211,7 @@ export class SatCatStore {
       ...(launchInfo?.keys() ?? []),
     ]);
     for (const id of ids) {
+      if (allowed && !allowed.has(id)) continue;
       const prev = this.entries.get(id);
       merged.set(id, {
         noradId: id,

@@ -79,7 +79,10 @@ async function main(): Promise<void> {
   const tleStore = new TleStore(resolve(DATA_DIR, "tle-cache.json"));
   await tleStore.load();
 
-  const satCatStore = new SatCatStore(resolve(DATA_DIR, "satcat-cache.json"));
+  const satCatStore = new SatCatStore(resolve(DATA_DIR, "satcat-cache.json"), {
+    getAllowedIds: () => tleStore.getNoradIds(),
+    waitForIds: () => tleStore.ready(),
+  });
   await satCatStore.load();
 
   const app = express();
