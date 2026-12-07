@@ -162,6 +162,8 @@ export class AggregatorGate {
 
   async wait(): Promise<void> {
     const now = Date.now();
+    // Clamp runaway future reservation drift if callers pile up.
+    if (this.nextSlotAt > now + 30_000) this.nextSlotAt = now + 30_000;
     const at = Math.max(now, this.nextSlotAt);
     this.nextSlotAt = at + AGGREGATOR_MIN_GAP_MS;
     if (at > now) await new Promise((r) => setTimeout(r, at - now));
@@ -244,8 +246,10 @@ export class Poller {
   private apiTimer: ReturnType<typeof setInterval> | null = null;
   private status: SourceStatus;
   private last: Aircraft[] = [];
-  /** Most recent API snapshot, used to supplement the radio. */
+  /** Most recent API snapshot, used to supplement (or fall back for) the radio. */
   private lastApi: Aircraft[] = [];
+  /** Timestamp of the last successful API supplement fetch (ms epoch). */
+  private lastApiOkAt: number | null = null;
   /** hex -> last good enrichment, so resolved routes never flicker back to "—". */
   private sticky = new Map<string, StickyEnrichment>();
   /** hex -> a route the geometry contradicted, for this callsign. Once caught
@@ -255,15 +259,22 @@ export class Poller {
     string,
     { callsign: string; knownOrigin?: string; knownDestination?: string; lastSeen: number }
   >();
-  /** Why the last poll failed, formatted for the status line. */
-  private lastError: string | null = null;
-  private lastErrorLogAt = 0;
+  /** Why the last poll failed per source, formatted for the status line. */
+  private lastRadioError: string | null = null;
+  private lastApiError: string | null = null;
+  /** Per-source error log deduplication (log once on change, remind hourly). */
+  private lastErrorLog: Record<
+    DataSource,
+    { key: string; at: number; suppressed: number } | null
+  > = { radio: null, api: null };
   /** After an HTTP 429, no API requests until this timestamp. */
   private apiBackoffUntil = 0;
   /** The apiUrl that earned the backoff — it doesn't carry over to another. */
   private apiBackoffFor: string | null = null;
   /** When the api source was last asked for the primary feed. */
   private lastApiPollAt = 0;
+  private tickInFlight = false;
+  private apiInFlight = false;
   private gate: AggregatorGate;
 
   constructor(private o: PollerOptions) {
@@ -321,6 +332,8 @@ export class Poller {
       clearInterval(this.apiTimer);
       this.apiTimer = null;
       this.lastApi = [];
+      this.lastApiOkAt = null;
+      this.lastApiError = null;
     }
   }
 
@@ -340,6 +353,12 @@ export class Poller {
         const ac = normalize(raw, now, jsonAgeSec);
         if (ac) list.push(ac);
       }
+      if (source === "radio") this.lastRadioError = null;
+      else this.lastApiError = null;
+      if (this.lastErrorLog[source]) {
+        console.log(`[poller] ${source} feed recovered`);
+        this.lastErrorLog[source] = null;
+      }
       // Area APIs sometimes return a far wider box than the radius we asked
       // for, so a 3-mile setup ends up showing flights across the country.
       // Trim to the configured radius ourselves (matching the renderer's
@@ -357,21 +376,45 @@ export class Poller {
       } catch {
         // keep the raw url — a malformed one is itself the diagnosis
       }
-      this.lastError = `${source} fetch failed: ${reason} (${host})`;
-      if (now - this.lastErrorLogAt > 30_000) {
-        this.lastErrorLogAt = now;
-        console.error(`[poller] ${source} fetch failed: ${reason} — ${url}`);
+      const errMsg = `${source} fetch failed: ${reason} (${host})`;
+      if (source === "radio") this.lastRadioError = errMsg;
+      else this.lastApiError = errMsg;
+      const logKey = `${reason} — ${url}`;
+      const prev = this.lastErrorLog[source];
+      if (!prev || prev.key !== logKey) {
+        this.lastErrorLog[source] = { key: logKey, at: now, suppressed: 0 };
+        console.error(`[poller] ${source} fetch failed: ${logKey}`);
+      } else if (now - prev.at >= 60 * 60_000) {
+        const suppressed = prev.suppressed + 1;
+        this.lastErrorLog[source] = { key: logKey, at: now, suppressed: 0 };
+        console.error(
+          `[poller] ${source} fetch failed: ${logKey} (still failing; ${suppressed} suppressed)`,
+        );
+      } else {
+        prev.suppressed++;
       }
       return null;
     }
   }
 
   private async refreshApi(): Promise<void> {
+    if (this.apiInFlight) return;
     if (this.o.getConfig().planetariumMode) return;
     if (this.apiBackedOff(Date.now())) return;
-    await this.gate.wait();
-    const list = await this.fetchList("api", Date.now());
-    if (list) this.lastApi = list;
+    this.apiInFlight = true;
+    try {
+      await this.gate.wait();
+      const fetchedAt = Date.now();
+      const list = await this.fetchList("api", fetchedAt);
+      if (list) {
+        this.lastApi = list;
+        this.lastApiOkAt = fetchedAt;
+      }
+    } catch (err) {
+      console.error("[poller] refreshApi error:", err instanceof Error ? err.message : err);
+    } finally {
+      this.apiInFlight = false;
+    }
   }
 
   /** Still inside a 429 backoff? One provider's rate limit says nothing about
@@ -399,6 +442,18 @@ export class Poller {
   }
 
   private async tick(): Promise<void> {
+    if (this.tickInFlight) return;
+    this.tickInFlight = true;
+    try {
+      await this.doTick();
+    } catch (err) {
+      console.error("[poller] tick error:", err instanceof Error ? err.message : err);
+    } finally {
+      this.tickInFlight = false;
+    }
+  }
+
+  private async doTick(): Promise<void> {
     let now = Date.now();
 
     if (this.o.getConfig().planetariumMode) {
@@ -433,26 +488,63 @@ export class Poller {
       now = Date.now();
     }
     const primary = await this.fetchList(this.o.source, now);
+    const supplement = this.o.source === "radio" && this.o.supplementApi;
+    const apiMaxAgeMs = Math.max(this.o.apiPollMs * 4, 30_000);
+    const apiFresh = this.lastApiOkAt !== null && now - this.lastApiOkAt <= apiMaxAgeMs;
+
     if (primary === null) {
+      // In radio mode with API supplement enabled, gracefully fall back to the
+      // public API snapshot whenever the local radio is unplugged or offline.
+      if (supplement && apiFresh) {
+        const fallback = this.lastApi.map((ac) => ({ ...ac }));
+        for (const ac of fallback) this.enrich(ac, now);
+        this.last = fallback;
+        this.pruneSticky(now);
+        this.status = {
+          source: this.o.source,
+          ok: true,
+          count: fallback.length,
+          lastOk: this.lastApiOkAt,
+          message: `API fallback (${this.lastRadioError ?? "radio unavailable"})`,
+        };
+        this.o.onSnapshot(now, fallback);
+        this.o.onStatus(this.status);
+        return;
+      }
+
+      const primaryErr =
+        this.o.source === "radio" ? this.lastRadioError : this.lastApiError;
+      const msg =
+        supplement && this.lastApiError
+          ? `${primaryErr ?? "radio fetch failed"} · ${this.lastApiError}`
+          : primaryErr ?? "source fetch failed";
       this.status = {
         ...this.status,
         ok: false,
-        message: this.lastError ?? "source fetch failed",
+        message: msg,
       };
       this.o.onStatus(this.status);
       return;
     }
-    const supplement = this.o.source === "radio" && this.o.supplementApi;
-    const merged = supplement ? mergeSources(primary, this.lastApi) : primary;
+
+    const freshApiList = supplement && apiFresh ? this.lastApi : [];
+    const merged = supplement ? mergeSources(primary, freshApiList) : primary;
     for (const ac of merged) this.enrich(ac, now);
     this.last = merged;
     this.pruneSticky(now);
+    const statusMsg = !supplement
+      ? undefined
+      : apiFresh
+        ? `radio + ${freshApiList.length} via API`
+        : this.lastApiError
+          ? `radio only (${this.lastApiError})`
+          : `radio + ${freshApiList.length} via API`;
     this.status = {
       source: this.o.source,
       ok: true,
       count: merged.length,
       lastOk: now,
-      message: supplement ? `radio + ${this.lastApi.length} via API` : undefined,
+      message: statusMsg,
     };
     this.o.onSnapshot(now, merged);
     this.o.onStatus(this.status);

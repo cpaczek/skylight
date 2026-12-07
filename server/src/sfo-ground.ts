@@ -37,6 +37,7 @@ export class SfoGroundPoller {
   private timer: ReturnType<typeof setInterval> | null = null;
   private last: { at: number; aircraft: GroundAircraft[] } | null = null;
   private lastErrorLogAt = 0;
+  private inFlight = false;
 
   constructor(
     private onUpdate: (at: number, aircraft: GroundAircraft[]) => void,
@@ -65,6 +66,8 @@ export class SfoGroundPoller {
   }
 
   private async poll(): Promise<void> {
+    if (this.inFlight) return;
+    this.inFlight = true;
     try {
       const url = buildPointUrl(this.getApiUrl(), SFO_LAT, SFO_LON, RADIUS_NM);
       await this.gate.wait();
@@ -108,6 +111,8 @@ export class SfoGroundPoller {
         this.lastErrorLogAt = now;
         console.warn(`[sfo-ground] poll failed: ${(err as Error).message}`);
       }
+    } finally {
+      this.inFlight = false;
     }
   }
 }
