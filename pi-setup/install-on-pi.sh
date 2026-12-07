@@ -62,7 +62,8 @@ esac
 
 if [ "$DATA_SOURCE" = radio ]; then
 echo "==> RTL-SDR Blog driver (works with V3/V4/V5, FlightAware Pro Stick, Nooelec, generic RTL2832U)"
-if ! command -v rtl_test >/dev/null 2>&1; then
+if [ ! -x /usr/local/bin/rtl_test ]; then
+  sudo apt-get purge -y 'librtlsdr*' rtl-sdr 2>/dev/null || true
   SRC=/tmp/rtl-sdr-blog
   rm -rf "$SRC"
   git clone --depth 1 https://github.com/rtlsdrblog/rtl-sdr-blog "$SRC"
@@ -112,7 +113,9 @@ After=network.target
 ExecStartPre=/bin/mkdir -p /run/dump1090-fa
 ExecStart=/usr/local/bin/dump1090-fa --device-type rtlsdr ${LOCATION_ARGS}--write-json /run/dump1090-fa --write-json-every 0.5 --quiet
 Restart=always
-RestartSec=3
+RestartSec=5
+RestartSteps=5
+RestartMaxDelaySec=120
 [Install]
 WantedBy=multi-user.target
 EOF
@@ -165,7 +168,8 @@ sudo sed \
   "$APPDIR/pi-setup/skylight-server.service" \
   | sudo tee /etc/systemd/system/skylight-server.service >/dev/null
 sudo systemctl daemon-reload
-sudo systemctl enable --now skylight-server.service
+sudo systemctl enable skylight-server.service
+sudo systemctl restart skylight-server.service
 
 # Nightly self-update (git checkouts only): fast-forward to the release branch,
 # rebuild, restart. AUTO_UPDATE=0 skips it; disable later with
