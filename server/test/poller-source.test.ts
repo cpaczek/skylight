@@ -90,6 +90,10 @@ describe("Poller radio supplement", () => {
     const poller = new Poller(makeOpts({ source: "radio", onSnapshot }));
     poller.start();
     await vi.advanceTimersByTimeAsync(1000);
+    const fetchedAt = poller.getStatus().lastOk;
+    expect(fetchedAt).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(poller.getStatus().lastOk).toBe(fetchedAt);
     poller.stop();
 
     expect(onSnapshot).toHaveBeenLastCalledWith(expect.any(Number), [

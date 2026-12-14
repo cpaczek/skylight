@@ -485,7 +485,7 @@ export class Poller {
       source: this.o.source,
       ok: true,
       count: merged.length,
-      lastOk: now,
+      lastOk: primary === null ? this.lastApiOkAt : now,
       message,
     };
     this.o.onSnapshot(now, merged);
