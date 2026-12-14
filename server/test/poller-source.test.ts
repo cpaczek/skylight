@@ -23,7 +23,7 @@ function makeOpts(over: Partial<PollerOptions>): PollerOptions {
   };
 }
 
-describe("Poller supplement-timer lifecycle (#15)", () => {
+describe("Poller radio supplement", () => {
   let fetchSpy: ReturnType<typeof vi.fn>;
 
   beforeEach(() => {
@@ -65,5 +65,114 @@ describe("Poller supplement-timer lifecycle (#15)", () => {
     // Primary api polls at 1s and 3s over 4100ms; a live supplement timer
     // would add 1 more at 4s.
     expect(fetchSpy).toHaveBeenCalledTimes(2);
+  });
+
+  it("publishes the filtered API feed when the radio returns 404", async () => {
+    fetchSpy.mockImplementation(async (url: string) =>
+      url.includes("localhost:8080")
+        ? { ok: false, status: 404 }
+        : {
+            ok: true,
+            json: async () => ({
+              ac: [
+                {
+                  hex: "abc123",
+                  t: "B738",
+                  lat: DEFAULT_CONFIG.centerLat,
+                  lon: DEFAULT_CONFIG.centerLon,
+                },
+                { hex: "def456", lat: 0, lon: 0 },
+              ],
+            }),
+          },
+    );
+    const onSnapshot = vi.fn();
+    const poller = new Poller(makeOpts({ source: "radio", onSnapshot }));
+    poller.start();
+    await vi.advanceTimersByTimeAsync(1000);
+    const fetchedAt = poller.getStatus().lastOk;
+    expect(fetchedAt).not.toBeNull();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(poller.getStatus().lastOk).toBe(fetchedAt);
+    poller.stop();
+
+    expect(onSnapshot).toHaveBeenLastCalledWith(expect.any(Number), [
+      expect.objectContaining({ hex: "abc123", typeName: "Boeing 737-800" }),
+    ]);
+    expect(poller.getStatus()).toMatchObject({
+      source: "radio",
+      ok: true,
+      count: 1,
+      message: expect.stringMatching(/API fallback.*radio fetch failed: HTTP 404/),
+    });
+  });
+
+  it("reports both errors when neither feed is available", async () => {
+    fetchSpy.mockImplementation(async (url: string) => ({
+      ok: false,
+      status: url.includes("localhost:8080") ? 404 : 403,
+    }));
+    const poller = new Poller(makeOpts({ source: "radio" }));
+    poller.start();
+    await vi.advanceTimersByTimeAsync(1000);
+    poller.stop();
+
+    const status = poller.getStatus();
+    expect(status.ok).toBe(false);
+    expect(status.message).toContain("HTTP 404");
+    expect(status.message).toContain("HTTP 403");
+  });
+
+  it("drops stale API aircraft from a healthy radio feed", async () => {
+    let apiAvailable = true;
+    fetchSpy.mockImplementation(async (url: string) => {
+      if (url.includes("localhost:8080")) {
+        return { ok: true, json: async () => ({ aircraft: [{ hex: "abc123" }] }) };
+      }
+      return apiAvailable
+        ? { ok: true, json: async () => ({ ac: [{ hex: "def456" }] }) }
+        : { ok: false, status: 403 };
+    });
+    const poller = new Poller(makeOpts({ source: "radio" }));
+    poller.start();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(poller.getSnapshot().aircraft).toHaveLength(2);
+
+    // Age the cache without running another supplement poll.
+    vi.setSystemTime(Date.now() + 30_000);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(poller.getSnapshot().aircraft).toMatchObject([{ hex: "abc123" }]);
+
+    apiAvailable = false;
+    await vi.advanceTimersByTimeAsync(3000);
+    poller.stop();
+    expect(poller.getSnapshot().aircraft).toMatchObject([{ hex: "abc123" }]);
+    expect(poller.getStatus()).toMatchObject({
+      ok: true,
+      message: expect.stringMatching(/radio only.*HTTP 403/),
+    });
+  });
+
+  it("stops publishing fallback positions after four slow API intervals", async () => {
+    let apiAvailable = true;
+    fetchSpy.mockImplementation(async (url: string) => {
+      if (url.includes("localhost:8080")) return { ok: false, status: 404 };
+      return apiAvailable
+        ? { ok: true, json: async () => ({ ac: [{ hex: "abc123" }] }) }
+        : { ok: false, status: 403 };
+    });
+    const onSnapshot = vi.fn();
+    const poller = new Poller(makeOpts({ source: "radio", apiPollMs: 10_000, onSnapshot }));
+    poller.start();
+    await vi.advanceTimersByTimeAsync(0);
+    apiAvailable = false;
+    await vi.advanceTimersByTimeAsync(40_000);
+    expect(poller.getStatus()).toMatchObject({ ok: true, count: 1 });
+
+    onSnapshot.mockClear();
+    await vi.advanceTimersByTimeAsync(1000);
+    poller.stop();
+    expect(onSnapshot).not.toHaveBeenCalled();
+    expect(poller.getStatus().ok).toBe(false);
   });
 });
