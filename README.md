@@ -22,6 +22,11 @@ https://github.com/user-attachments/assets/9256b0eb-cc27-4388-9a4f-0a6c05468304
 
 </p>
 
+*The default Docker setup gets aircraft positions from a public ADS-B feed, so Skylight
+can draw the planes on your ceiling without a radio or camera. The ceiling display has
+no cloud or live-weather layer. The optional sky camera sends footage to the TV dashboard
+and doesn’t add clouds to the ceiling.*
+
 Skylight decodes ADS-B from a cheap RTL-SDR radio and renders the planes physically
 flying over you onto a ceiling-pointed projector. A jet you'd hear overhead glides
 across your ceiling at the same moment - labeled with its airline, type, and where it's
